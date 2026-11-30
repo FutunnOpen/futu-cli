@@ -165,7 +165,7 @@ Most commands support `--format json` for JSON output and `--format table` (defa
 | Command | Description |
 |---------|-------------|
 | `futu quote <symbol...>` | Query real-time quotes for one or more securities |
-| `futu quote subscribe` | Subscribe to realtime pushes for a bounded time. Defaults: `--duration 20s`, `--max-messages 50`. Output and protocol: [docs/quote-subscribe.md](docs/quote-subscribe.md) |
+| `futu quote subscribe` | Subscribe to real-time quote, order book, ticker, or K-line pushes |
 | `futu basicinfo <symbol...>` | Query static security information |
 | `futu snapshot <symbol...>` | Query market snapshots in batch |
 | `futu kline <symbol>` | Query recent K-line/candlestick data |
@@ -203,12 +203,20 @@ Examples:
 
 ```bash
 futu quote HK.00700 US.AAPL --format json
+futu quote subscribe --symbols HK.00700,US.AAPL --types quote,order_book --duration 20s
+futu quote subscribe --symbols US.AAPL --types kline --kline-period 1m
 futu kline US.AAPL --ktype 1 --format json
 futu capital HK.00700 --view history --period-type WEEK --format json
 futu search AAPL --format json
 futu plate --view list --market HK --plate-class INDUSTRY --format json
 futu trading-days --market US --start 2026-10-01 --end 2026-10-31 --format json
 ```
+
+`futu quote subscribe` requires comma-separated `--symbols` and accepts comma-separated `--types`: `quote` (default), `order_book`, `ticker`, and `kline`. For K-lines, `--kline-period` defaults to `1m` and `--kline-adjust` defaults to `none`. The command stops after `--duration` (default `20s`, maximum `30m`) or `--max-messages` subscribed pushes (default `50`; `0` removes the message limit).
+
+Each server message is printed to stdout as one JSON line. A successful subscription acknowledgement has `ret_code` 0 and `data.id` `sub-1`; pushes have a `type` of `QUOTE`, `ORDER_BOOK`, `TICKER`, or `KLINE`. `BROKER_QUEUE` may accompany `order_book` for eligible symbols and counts toward the message limit; `MARKET_STATE` is printed but does not count. Server errors terminate the command with an error message.
+
+The command authenticates using the stored OAuth token, which is not printed, and connects to the [quote push WebSocket](https://open.futunn.com/zh-cn/api/quote/push/overview) at `wss://webapi-quote.futunn.com/ws` (derived from `api_base`). It keeps the connection alive, refreshes the token about every five minutes, and reconnects and resubscribes after a disconnect.
 
 ### Trading
 
