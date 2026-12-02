@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -198,6 +199,8 @@ var canonicalDealFields = map[string]bool{
 
 // PlaceOrderRequest is the payload for placing a new order.
 type PlaceOrderRequest struct {
+	ClientRequestID  string          `json:"-"`
+	ResponseHeaders  *http.Header    `json:"-"`
 	Account          string          `json:"-"`
 	Code             string          `json:"code"`
 	Side             string          `json:"side"`
@@ -223,6 +226,7 @@ type PlaceOrderRequest struct {
 }
 
 type placeOrderPayload struct {
+	ClientRequestID  string          `json:"client_request_id,omitempty"`
 	Code             string          `json:"code,omitempty"`
 	Side             string          `json:"side"`
 	OrderType        string          `json:"order_type"`
@@ -247,33 +251,38 @@ type placeOrderPayload struct {
 
 // ModifyOrderRequest is the payload for modifying an existing order.
 type ModifyOrderRequest struct {
-	Account     string          `json:"-"`
-	Exchange    string          `json:"exchange"`
-	Qty         int64           `json:"-"`
-	Price       string          `json:"-"`
-	AuxPrice    string          `json:"-"`
-	TrailType   string          `json:"-"`
-	TrailValue  string          `json:"-"`
-	TrailSpread string          `json:"-"`
-	AlgoInfo    json.RawMessage `json:"-"`
-	QtyText     string          `json:"-"`
+	ClientRequestID string          `json:"-"`
+	ResponseHeaders *http.Header    `json:"-"`
+	Account         string          `json:"-"`
+	Exchange        string          `json:"exchange"`
+	Qty             int64           `json:"-"`
+	Price           string          `json:"-"`
+	AuxPrice        string          `json:"-"`
+	TrailType       string          `json:"-"`
+	TrailValue      string          `json:"-"`
+	TrailSpread     string          `json:"-"`
+	AlgoInfo        json.RawMessage `json:"-"`
+	QtyText         string          `json:"-"`
 }
 
 type modifyOrderPayload struct {
-	Exchange    string          `json:"exchange"`
-	Qty         string          `json:"qty"`
-	Price       string          `json:"price,omitempty"`
-	AuxPrice    string          `json:"aux_price,omitempty"`
-	TrailType   string          `json:"trail_type,omitempty"`
-	TrailValue  string          `json:"trail_value,omitempty"`
-	TrailSpread string          `json:"trail_spread,omitempty"`
-	AlgoInfo    json.RawMessage `json:"algo_info,omitempty"`
+	ClientRequestID string          `json:"client_request_id,omitempty"`
+	Exchange        string          `json:"exchange"`
+	Qty             string          `json:"qty"`
+	Price           string          `json:"price,omitempty"`
+	AuxPrice        string          `json:"aux_price,omitempty"`
+	TrailType       string          `json:"trail_type,omitempty"`
+	TrailValue      string          `json:"trail_value,omitempty"`
+	TrailSpread     string          `json:"trail_spread,omitempty"`
+	AlgoInfo        json.RawMessage `json:"algo_info,omitempty"`
 }
 
 // CancelOrderRequest is the payload for cancelling an existing order.
 type CancelOrderRequest struct {
-	Account  string `json:"-"`
-	Exchange string `json:"exchange"`
+	ClientRequestID string       `json:"-"`
+	ResponseHeaders *http.Header `json:"-"`
+	Account         string       `json:"-"`
+	Exchange        string       `json:"exchange"`
 }
 
 type OrderConfirmRequest struct {
@@ -991,10 +1000,13 @@ type tradingInfoResponse struct {
 
 // PlaceOrder submits a new order and returns the resulting order record.
 func (s *TradeService) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (*Order, error) {
+	if err := ValidateClientRequestID(req.ClientRequestID); err != nil {
+		return nil, err
+	}
 	payload := newPlaceOrderPayload(req)
 	opts := client.CallOpts{
-		Body:       payload,
-		PathParams: map[string]string{"acc_id": req.Account},
+		Body: payload, PathParams: map[string]string{"acc_id": req.Account},
+		DisableRetries: len(req.ClientRequestID) == 0, RespectRetryAfter: true, ResponseHeaders: req.ResponseHeaders,
 	}
 
 	var resp placeOrderResponse
@@ -1004,13 +1016,20 @@ func (s *TradeService) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (*
 	if err := finishOrderAction(req.Account, "", resp); err != nil {
 		return nil, err
 	}
+	if err := ValidatePlacedOrderID(resp.Data.OrderID); err != nil {
+		return nil, err
+	}
 	return newPlacedOrder(req, resp.Data.OrderID), nil
 }
 
 // ModifyOrder changes the price and/or quantity of an existing order.
 func (s *TradeService) ModifyOrder(ctx context.Context, orderID string, req ModifyOrderRequest) (*Order, error) {
+	if err := ValidateClientRequestID(req.ClientRequestID); err != nil {
+		return nil, err
+	}
 	opts := client.CallOpts{
-		Body: newModifyOrderPayload(req),
+		Body:           newModifyOrderPayload(req),
+		DisableRetries: len(req.ClientRequestID) == 0, RespectRetryAfter: true, ResponseHeaders: req.ResponseHeaders,
 		PathParams: map[string]string{
 			"acc_id":   req.Account,
 			"order_id": orderID,
@@ -1029,12 +1048,21 @@ func (s *TradeService) ModifyOrder(ctx context.Context, orderID string, req Modi
 
 // CancelOrder deletes an existing order.
 func (s *TradeService) CancelOrder(ctx context.Context, orderID string, req CancelOrderRequest) error {
+	if err := ValidateClientRequestID(req.ClientRequestID); err != nil {
+		return err
+	}
 	opts := client.CallOpts{
 		PathParams: map[string]string{
 			"acc_id":   req.Account,
 			"order_id": orderID,
 		},
-		Params: url.Values{"exchange": {req.Exchange}},
+		Params:         url.Values{"exchange": {req.Exchange}},
+		DisableRetries: len(req.ClientRequestID) == 0, RespectRetryAfter: true, ResponseHeaders: req.ResponseHeaders,
+	}
+	if len(req.ClientRequestID) > 0 {
+		opts.Body = struct {
+			ClientRequestID string `json:"client_request_id"`
+		}{ClientRequestID: req.ClientRequestID}
 	}
 
 	var resp placeOrderResponse
@@ -1528,7 +1556,8 @@ func accountParams(account string) url.Values {
 
 func newPlaceOrderPayload(req PlaceOrderRequest) placeOrderPayload {
 	payload := placeOrderPayload{
-		Code: req.Code, Side: req.Side, OrderType: req.OrderType,
+		ClientRequestID: req.ClientRequestID,
+		Code:            req.Code, Side: req.Side, OrderType: req.OrderType,
 		Qty: quantityString(req.QtyText, req.Qty), Price: req.Price,
 		TimeInForce: req.TimeInForce, LotType: req.LotType, Remark: req.Remark,
 		Session: req.Session, AuxPrice: req.AuxPrice, OrderClass: req.OrderClass,
@@ -1549,12 +1578,13 @@ func quantityString(text string, fallback int64) string {
 
 func newModifyOrderPayload(req ModifyOrderRequest) modifyOrderPayload {
 	payload := modifyOrderPayload{
-		Exchange:    req.Exchange,
-		Qty:         quantityString(req.QtyText, req.Qty),
-		TrailType:   req.TrailType,
-		TrailValue:  req.TrailValue,
-		TrailSpread: req.TrailSpread,
-		AlgoInfo:    req.AlgoInfo,
+		ClientRequestID: req.ClientRequestID,
+		Exchange:        req.Exchange,
+		Qty:             quantityString(req.QtyText, req.Qty),
+		TrailType:       req.TrailType,
+		TrailValue:      req.TrailValue,
+		TrailSpread:     req.TrailSpread,
+		AlgoInfo:        req.AlgoInfo,
 	}
 	payload.Price = req.Price
 	payload.AuxPrice = req.AuxPrice

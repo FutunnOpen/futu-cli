@@ -35,6 +35,7 @@ const (
 	headerReportSource = "X-Fhl-Report-Source"
 	headerAuth         = "Authorization"
 	headerContentType  = "Content-Type"
+	headerRetryAfter   = "Retry-After"
 
 	contentTypeJSON = "application/json"
 )
@@ -46,6 +47,9 @@ const (
 	// CtxKeyCommand stores the current CLI command name in the context.
 	CtxKeyCommand contextKey = iota
 	ctxKeyPathTemplate
+	ctxKeyDisableRetries
+	ctxKeyResponseHeaders
+	ctxKeyRespectRetryAfter
 )
 
 // ── Client ───────────────────────────────────────────────────────────────────
@@ -71,9 +75,12 @@ type requestReporter interface {
 
 // CallOpts carries optional parameters for the Call method.
 type CallOpts struct {
-	Params     url.Values
-	Body       any
-	PathParams map[string]string // e.g. {id} substitution
+	Params            url.Values
+	Body              any
+	PathParams        map[string]string // e.g. {id} substitution
+	DisableRetries    bool
+	RespectRetryAfter bool
+	ResponseHeaders   *http.Header
 }
 
 // ── Options ──────────────────────────────────────────────────────────────────
@@ -168,6 +175,13 @@ func (c *Client) Call(ctx context.Context, endpoint string, opts CallOpts, resul
 	}
 	path := resolvePathParams(ep.Path, opts.PathParams)
 	ctx = context.WithValue(ctx, ctxKeyPathTemplate, ep.Path)
+	ctx = context.WithValue(ctx, ctxKeyDisableRetries, opts.DisableRetries)
+	ctx = context.WithValue(ctx, ctxKeyRespectRetryAfter, opts.RespectRetryAfter)
+	headers := opts.ResponseHeaders
+	if headers == nil {
+		headers = new(http.Header)
+	}
+	ctx = context.WithValue(ctx, ctxKeyResponseHeaders, headers)
 	return c.Do(ctx, ep.Method, path, opts.Params, opts.Body, result)
 }
 
@@ -235,7 +249,7 @@ func (c *Client) doWithRetry(ctx context.Context, method, fullURL, path, pathTem
 		if lastErr == nil {
 			return nil
 		}
-		if !isRetryable(lastErr) || attempt == maxRetries-1 {
+		if retriesDisabled(ctx) || hasRetryAfter(ctx) || !isRetryable(lastErr) || attempt == maxRetries-1 {
 			break
 		}
 		if err := sleep(ctx, backoff); err != nil {
@@ -244,6 +258,17 @@ func (c *Client) doWithRetry(ctx context.Context, method, fullURL, path, pathTem
 		backoff *= backoffMultiply
 	}
 	return lastErr
+}
+
+func retriesDisabled(ctx context.Context) bool {
+	disabled, _ := ctx.Value(ctxKeyDisableRetries).(bool)
+	return disabled
+}
+
+func hasRetryAfter(ctx context.Context) bool {
+	headers, _ := ctx.Value(ctxKeyResponseHeaders).(*http.Header)
+	respect, _ := ctx.Value(ctxKeyRespectRetryAfter).(bool)
+	return respect && headers != nil && len(headers.Get(headerRetryAfter)) > 0
 }
 
 // sleep pauses for the given duration or returns early if the context is cancelled.
@@ -284,6 +309,10 @@ func (c *Client) sendAndParse(ctx context.Context, method, fullURL, path, pathTe
 		return fmt.Errorf("build request: %w", err)
 	}
 
+	headers, _ := ctx.Value(ctxKeyResponseHeaders).(*http.Header)
+	if headers != nil {
+		*headers = nil
+	}
 	start := time.Now()
 	resp, err := c.http.Do(req)
 	duration := time.Since(start).Milliseconds()
@@ -293,6 +322,9 @@ func (c *Client) sendAndParse(ctx context.Context, method, fullURL, path, pathTe
 		return wrapped
 	}
 	defer resp.Body.Close()
+	if headers != nil {
+		*headers = resp.Header.Clone()
+	}
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
