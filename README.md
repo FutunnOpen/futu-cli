@@ -165,6 +165,7 @@ Most commands support `--format json` for JSON output and `--format table` (defa
 | Command | Description |
 |---------|-------------|
 | `futu quote <symbol...>` | Query real-time quotes for one or more securities |
+| `futu quote subscribe` | Subscribe to real-time quote, order book, ticker, or K-line pushes |
 | `futu basicinfo <symbol...>` | Query static security information |
 | `futu snapshot <symbol...>` | Query market snapshots in batch |
 | `futu kline <symbol>` | Query recent K-line/candlestick data |
@@ -184,7 +185,7 @@ Most commands support `--format json` for JSON output and `--format table` (defa
 | `futu option-data <symbol>` | Query option expiration, strategy, spread, exercise probability, or volatility data |
 | `futu plate [symbol]` | Query plate lists, plate stocks, or owner plates |
 | `futu research <symbol>` | Query analyst consensus, Morningstar reports, or rating summaries |
-| `futu search [keyword]` | Search news, community posts, or stock feeds by keyword; also accepts `--keyword` |
+| `futu search [keyword]` | Search community content, news, or securities by keyword. Default `--type` is `community`; also accepts `--keyword` |
 | `futu shareholders <symbol>` | Query shareholder overview, institutional holders, holding changes, and insider data |
 | `futu short <symbol>` | Query short volume or short interest |
 | `futu valuation [symbol]` | Query valuation detail, plate stocks, index stocks, or index plates |
@@ -202,39 +203,49 @@ Examples:
 
 ```bash
 futu quote HK.00700 US.AAPL --format json
+futu quote subscribe --symbols HK.00700,US.AAPL --types quote,order_book --duration 20s
+futu quote subscribe --symbols US.AAPL --types kline --kline-period 1m
 futu kline US.AAPL --ktype 1 --format json
 futu capital HK.00700 --view history --period-type WEEK --format json
-futu search AAPL --type community --format json
+futu search AAPL --format json
 futu plate --view list --market HK --plate-class INDUSTRY --format json
 futu trading-days --market US --start 2026-10-01 --end 2026-10-31 --format json
 ```
 
+`futu quote subscribe` requires comma-separated `--symbols` and accepts comma-separated `--types`: `quote` (default), `order_book`, `ticker`, and `kline`. For K-lines, `--kline-period` defaults to `1m` and `--kline-adjust` defaults to `none`. The command stops after `--duration` (default `20s`, maximum `30m`) or `--max-messages` subscribed pushes (default `50`; `0` removes the message limit).
+
+Each server message is printed to stdout as one JSON line. A successful subscription acknowledgement has `ret_code` 0 and `data.id` `sub-1`; pushes have a `type` of `QUOTE`, `ORDER_BOOK`, `TICKER`, or `KLINE`. `BROKER_QUEUE` may accompany `order_book` for eligible symbols and counts toward the message limit; `MARKET_STATE` is printed but does not count. Server errors terminate the command with an error message.
+
+The command authenticates using the stored OAuth token, which is not printed, and connects to the [quote push WebSocket](https://open.futunn.com/zh-cn/api/quote/push/overview) at `wss://webapi-quote.futunn.com/ws` (derived from `api_base`). It keeps the connection alive, refreshes the token about every five minutes, and reconnects and resubscribes after a disconnect.
+
 ### Trading
 
-Securities and crypto order writes default to dry-run. The first call validates and previews the request, returns a three-digit confirmation code, and does not submit. Re-run the same command with `--execute <code>` to place, modify, or cancel.
+Securities and crypto order writes default to dry-run. The first call validates and previews the request, returns a three-digit confirmation code, and does not submit. Re-run the same command with `--execute <code>` to place, modify, or cancel. If a successful placement response has no order ID, the result is unknown; check current and historical orders before retrying.
+
+Securities order buy, sell, place, modify, and cancel accept `--client-request-id` (16–64 ASCII letters, digits, `-`, or `_`). If omitted, the CLI generates a UUID when the operation is submitted and prints it to stderr before sending the request. Automatic retries reuse that key. For a later manual retry within 10 minutes, pass the same key with `--client-request-id` and keep the request identical; a newly generated key is a new request. If the result is uncertain, check order status before retrying. The CLI shows replay status on stderr. If the server returns `Retry-After` on an error, the CLI stops automatic retries and reports the requested wait time.
 
 | Command | Description |
 |---------|-------------|
 | `futu account list` | List authorized trading accounts; the Account ID is used as `--account` |
 | `futu account funds` | Query account funds (total assets, cash, market value, buying power, P/L, risk status) |
 | `futu position` | List positions; filter by `--symbol US.AAPL` or P/L ratio |
-| `futu order buy <symbol> <qty>` | Preview a buy order (market/limit/stop/limit_if_touched); submit with `--execute` |
-| `futu order sell <symbol> <qty>` | Preview a sell order; submit with `--execute` |
+| `futu order buy <symbol> <qty>` | Preview a buy order (market/limit/stop/limit_if_touched); submit with `--execute`. `qty` is a decimal string. JP accounts with more than one sub-account need `--sub-acc-id` |
+| `futu order sell <symbol> <qty>` | Preview a sell order; submit with `--execute`. Same quantity and `--sub-acc-id` rules as buy |
 | `futu order place <qty>` | Preview a generic securities order (SELL_SHORT, BUY_BACK, conditional, multi-leg) |
-| `futu order modify <order-id>` | Preview order qty/price/trigger changes; requires `--exchange`; submit with `--execute` |
+| `futu order modify <order-id>` | Preview order qty/price/trigger changes; requires `--exchange`; submit with `--execute`. `--qty` is a decimal string |
 | `futu order cancel <order-id>` | Preview cancel; requires `--exchange`; submit with `--execute` |
-| `futu order list` | List open orders; supports `--market` and `--page-size` |
-| `futu order history` | List historical orders; supports `--market`, `--symbol US.AAPL`, `--start`/`--end` (microseconds) |
+| `futu order list` | List open orders. Supports `--market`, `--page-size` (1–100, default 50), and an optional starting `--page-flag`. Later pages are fetched automatically |
+| `futu order history` | List historical orders. Supports `--market`, `--symbol US.AAPL`, `--start`/`--end` (microseconds; omitted means the server uses a 90-day window), `--page-size`, and an optional starting `--page-flag` |
 | `futu order detail <order-id> [order-id...]` | Batch query order details; up to 100 IDs; requires `--exchange` |
-| `futu order max-qty <symbol>` | Query max buy/sell/sell-short/buy-back quantities and margin requirements |
-| `futu deal` | List today's filled trades |
-| `futu deal history` | List historical filled trades; supports `--market`, `--symbol US.AAPL`, `--start`/`--end` (microseconds) |
+| `futu order max-qty <symbol>` | Query max buy/sell/sell-short/buy-back quantities and margin requirements. JP accounts with more than one sub-account need `--sub-acc-id` |
+| `futu deal` | List today's filled trades. Supports `--market`, `--page-size` (1–100), and an optional starting `--page-flag` |
+| `futu deal history` | List historical filled trades. Supports `--market`, `--symbol US.AAPL`, `--start`/`--end` (microseconds; omitted means a 90-day window), `--page-size`, and an optional starting `--page-flag` |
 
 Examples:
 
 ```bash
-futu order buy US.AAPL 1 --type limit --price 180
-futu order buy US.AAPL 1 --type limit --price 180 --execute <confirmation_code>
+futu order buy US.AAPL 1 --type limit --price 180 --client-request-id <unique-request-id>
+futu order buy US.AAPL 1 --type limit --price 180 --client-request-id <unique-request-id> --execute <confirmation_code>
 futu order cancel <order-id> --exchange US --execute <confirmation_code>
 ```
 
