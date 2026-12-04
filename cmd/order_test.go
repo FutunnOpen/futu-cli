@@ -162,6 +162,16 @@ func TestBuildPlaceOrderRequestPreservesPriceAndAdvancedFields(t *testing.T) {
 	}
 }
 
+func TestNormalizeTradingSessionAcceptsPostMkt(t *testing.T) {
+	got, err := normalizeTradingSession(" Post-Mkt ")
+	if err != nil || got != "Post-Mkt" {
+		t.Fatalf("session = %q, err = %v", got, err)
+	}
+	if _, err := normalizeTradingSession("NOT_A_SESSION"); err == nil {
+		t.Fatal("normalizeTradingSession() expected error")
+	}
+}
+
 func TestNormalizeOrderTypeRejectsUnknownType(t *testing.T) {
 	if _, err := normalizeOrderType("not-an-order"); err == nil {
 		t.Fatal("normalizeOrderType() expected error")
