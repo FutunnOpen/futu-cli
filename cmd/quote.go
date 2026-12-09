@@ -32,7 +32,7 @@ var quoteCmd = &cobra.Command{
 	Long: `Get real-time quotes for one or more symbols. For US stocks, pre-market, post-market, or overnight sessions are printed as additional rows when available.
 
 Symbol format:
-  MARKET.CODE, for example US.AAPL or HK.00700`,
+  MARKET.CODE, for example US.AAPL, HK.00700, or KS.KXNFLGAME-26DEC07DALSEA-SEA`,
 	Example: `  futu quote HK.00700
   futu quote US.AAPL
   futu quote US.AAPL --format json`,
