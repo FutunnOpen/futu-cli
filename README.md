@@ -145,7 +145,7 @@ A report includes the command name, HTTP method, API path, status code, duration
 
 ## Commands
 
-Most commands support `--format json` for JSON output and `--format table` (default) for tabular output. Commands that interact with an account accept `--account <account-id>`; use `futu account list` to find the ID. Securities quote/trading symbols use `MARKET.CODE`, for example `US.AAPL` or `HK.00700`; crypto symbols keep their pair format, for example `BTCUSD`.
+Most commands support `--format json` for JSON output and `--format table` (default) for tabular output. Commands that interact with an account accept `--account <account-id>`; use `futu account list` to find the ID. Securities quote/trading symbols use `MARKET.CODE`, for example `US.AAPL`, `HK.00700` or the event contract `KS.KXNFLGAME-26DEC07DALSEA-SEA`; crypto symbols keep their pair format, for example `BTCUSD`.
 
 ### Authentication
 

@@ -24,6 +24,7 @@ const (
 	MarketHKCC   = "HKCC"
 	MarketBMD    = "BMD"
 	MarketBMS    = "BMS"
+	MarketKS     = "KS"
 	MarketCrypto = "CRYPTO"
 )
 
@@ -44,6 +45,7 @@ var knownMarkets = map[string]bool{
 	MarketHKCC: true,
 	MarketBMD:  true,
 	MarketBMS:  true,
+	MarketKS:   true,
 }
 
 // HK stock code width for zero-padding.
@@ -122,6 +124,9 @@ func isAllDigits(s string) bool {
 }
 
 func normalizeCode(code, market string) string {
+	if market == MarketKS {
+		return code
+	}
 	if market == MarketHK && isAllDigits(code) {
 		return padLeft(code, '0', hkCodeWidth)
 	}
