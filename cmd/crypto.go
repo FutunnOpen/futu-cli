@@ -567,21 +567,25 @@ func buildCryptoMaxQtyRequest(symbol string) (service.CryptoMaxQtyRequest, error
 		return service.CryptoMaxQtyRequest{}, fmt.Errorf("account ID is required; use --account or configure default_account")
 	}
 	normalizedSymbol := normalizeCryptoSymbol(symbol)
+	currency := strings.ToUpper(strings.TrimSpace(cryptoOrderFlags.currency))
+	if len(currency) == 0 {
+		currency = defaultCryptoCurrency
+	}
 	return service.CryptoMaxQtyRequest{
 		Account:   account,
-		OrderType: strings.ToUpper(strings.TrimSpace(cryptoOrderFlags.orderType)),
-		Currency:  strings.ToUpper(strings.TrimSpace(cryptoOrderFlags.currency)),
-		Coin:      cryptoMaxQtyCoin(normalizedSymbol),
+		OrderType: cryptoOrderTypeOrDefault(cryptoOrderFlags.orderType),
+		Currency:  currency,
+		Coin:      cryptoMaxQtyCoin(normalizedSymbol, currency),
 		Price:     strings.TrimSpace(cryptoOrderFlags.price),
 	}, nil
 }
 
-func cryptoMaxQtyCoin(symbol string) string {
+func cryptoMaxQtyCoin(symbol string, currency string) string {
 	coin := strings.ToUpper(strings.TrimSpace(cryptoOrderFlags.coin))
 	if len(coin) > 0 {
 		return coin
 	}
-	return inferCryptoCoin(symbol, strings.ToUpper(strings.TrimSpace(cryptoOrderFlags.currency)))
+	return inferCryptoCoin(symbol, currency)
 }
 
 func inferCryptoCoin(symbol string, currency string) string {
@@ -687,7 +691,7 @@ func newCryptoPlaceOrderRequest(
 		ReqID:           reqID,
 		Side:            side,
 		Symbol:          normalizeCryptoSymbol(symbol),
-		OrderType:       strings.ToUpper(strings.TrimSpace(cryptoOrderFlags.orderType)),
+		OrderType:       cryptoOrderTypeOrDefault(cryptoOrderFlags.orderType),
 		TimeInForce:     strings.ToUpper(strings.TrimSpace(cryptoOrderFlags.timeInForce)),
 		Price:           strings.TrimSpace(cryptoOrderFlags.price),
 		Qty:             strings.TrimSpace(cryptoOrderFlags.qty),
@@ -695,6 +699,14 @@ func newCryptoPlaceOrderRequest(
 		ExpireTime:      strings.TrimSpace(cryptoOrderFlags.expireTime),
 		ConditionalInfo: conditionalInfo,
 	}
+}
+
+func cryptoOrderTypeOrDefault(orderType string) string {
+	orderType = strings.ToUpper(strings.TrimSpace(orderType))
+	if len(orderType) == 0 {
+		return defaultCryptoOrderType
+	}
+	return orderType
 }
 
 func buildCryptoModifyOrderRequest() (service.CryptoModifyOrderRequest, error) {
