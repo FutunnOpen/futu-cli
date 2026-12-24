@@ -1,7 +1,9 @@
 package cmd
 
 import (
+	"encoding/json"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -168,11 +170,87 @@ func TestAuthorizationURLUsesConfiguredAPIBase(t *testing.T) {
 		State:       "state-abc",
 		PKCE:        &auth.PKCEParams{CodeChallenge: "challenge123", Method: "S256"},
 	}
-	if err := assignAuthorizationURL(request); err != nil {
+	if err := assignAuthorizationURL(request, false); err != nil {
 		t.Fatalf("assignAuthorizationURL() error = %v", err)
 	}
 	if !strings.HasPrefix(request.URL, "https://alt-webapi.example.test/oauth2/authorize/confirm?") {
 		t.Fatalf("authorization URL = %q", request.URL)
+	}
+	if strings.Contains(request.URL, "prompt=") {
+		t.Fatal("reuse mode fallback must not force fresh consent")
+	}
+}
+
+func TestLoginReuseTokenSkipsAuthorization(t *testing.T) {
+	path, previous := loginHandoffFixture(t)
+	if err := loginWith(path, true, func(string, bool) error {
+		t.Fatal("login --reuse-token should reuse the existing valid token")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertStoredGrant(t, path, previous.AccessToken, previous.Scope)
+}
+
+func TestDefaultLoginReauthorizesAndReplacesOnlyAfterSuccess(t *testing.T) {
+	path, previous := loginHandoffFixture(t)
+	err := loginWith(path, false, func(target string, reauthorize bool) error {
+		if !reauthorize || target != path {
+			t.Fatal("reauthorization was not started for the current token file")
+		}
+		assertStoredGrant(t, path, previous.AccessToken, previous.Scope)
+		return exchangeAndSave(&auth.CallbackResult{Error: "access_denied"}, nil, path)
+	})
+	if err == nil {
+		t.Fatal("expected a declined authorization to fail")
+	}
+	assertStoredGrant(t, path, previous.AccessToken, previous.Scope)
+
+	if err := saveLoginToken(&auth.TokenResponse{}, previous.ClientID, path); err == nil {
+		t.Fatal("expected an unusable token response to fail")
+	}
+	assertStoredGrant(t, path, previous.AccessToken, previous.Scope)
+
+	const newAccessToken, newScope = "new-access", "trade:read"
+	response := &auth.TokenResponse{
+		AccessToken: newAccessToken, Scope: newScope, ExpiresIn: int(time.Hour.Seconds()),
+		Account: previous.Account,
+	}
+	if err := saveLoginToken(response, previous.ClientID, path); err != nil {
+		t.Fatalf("replace token: %v", err)
+	}
+	assertStoredGrant(t, path, newAccessToken, newScope)
+}
+
+func loginHandoffFixture(t *testing.T) (string, *auth.TokenStore) {
+	t.Helper()
+	keyring.MockInit()
+	previousConfig := cfg
+	t.Cleanup(func() { cfg = previousConfig })
+	cfg = &config.Config{
+		APIBase: "https://webapi.futunn.com", ClientID: "existing-client",
+		ClientIDAPIBase: "webapi.futunn.com", ClientIDOAuthBase: "https://webapi.futunn.com",
+	}
+	path := t.TempDir() + "/token.enc"
+	store := &auth.TokenStore{
+		AccessToken: "previous-access", RefreshToken: "previous-refresh",
+		ClientID: cfg.ClientID, ExpiresAt: time.Now().Add(time.Hour), Scope: "trade:read trade:write",
+		Account: auth.AccountInfo{AccountID: "account", AccountType: "cash"},
+	}
+	if err := store.Save(path); err != nil {
+		t.Fatalf("save old token: %v", err)
+	}
+	return path, store
+}
+
+func assertStoredGrant(t *testing.T, path, accessToken, scope string) {
+	t.Helper()
+	got, err := auth.LoadToken(path)
+	if err != nil {
+		t.Fatalf("load active token: %v", err)
+	}
+	if got.AccessToken != accessToken || got.Scope != scope {
+		t.Fatalf("unexpected active token or scope: scope = %q, want %q", got.Scope, scope)
 	}
 }
 
@@ -207,6 +285,7 @@ func TestStatusRefreshClientIDRejectsUnboundStoredClientID(t *testing.T) {
 }
 
 func TestNewAuthStatusValidToken(t *testing.T) {
+	const configuredClientID = "configured-client-id"
 	now := time.Now()
 	store := &auth.TokenStore{
 		LoggedInAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour),
@@ -220,9 +299,12 @@ func TestNewAuthStatusValidToken(t *testing.T) {
 		},
 		QuotePermissions: []string{"HK", "US"},
 	}
-	status := newAuthStatus(store, "/tmp/token.enc")
+	status := newAuthStatus(store, configuredClientID)
 	if status.Token.Status != statusLoggedIn {
 		t.Fatalf("status = %q", status.Token.Status)
+	}
+	if status.Token.ClientID != configuredClientID {
+		t.Fatalf("client ID = %q, want %q", status.Token.ClientID, configuredClientID)
 	}
 	if status.Token.LoggedInAt == nil || status.Token.ExpiresAt == nil {
 		t.Fatal("expected login and expiry timestamps")
@@ -250,7 +332,7 @@ func TestNewAuthStatusOmitsAccountWithOnlyUserIdentifiers(t *testing.T) {
 			AccountNo: "account-1",
 		},
 	}
-	status := newAuthStatus(store, "/tmp/token.enc")
+	status := newAuthStatus(store, "")
 	if status.Account != nil {
 		t.Fatalf("account with only sensitive user IDs must be omitted: %#v", status.Account)
 	}
@@ -258,19 +340,113 @@ func TestNewAuthStatusOmitsAccountWithOnlyUserIdentifiers(t *testing.T) {
 
 func TestNewAuthStatusExpiredToken(t *testing.T) {
 	store := &auth.TokenStore{ExpiresAt: time.Now().Add(-time.Minute)}
-	status := newAuthStatus(store, "/tmp/token.enc")
+	status := newAuthStatus(store, "")
 	if status.Token.Status != statusExpired {
 		t.Fatalf("status = %q", status.Token.Status)
 	}
 }
 
 func TestNewAuthStatusWithoutToken(t *testing.T) {
-	status := newAuthStatus(nil, "/tmp/token.enc")
+	const configuredClientID = "configured-client-id"
+	status := newAuthStatus(nil, configuredClientID)
 	if status.Token.Status != statusNotLoggedIn {
 		t.Fatalf("status = %q", status.Token.Status)
 	}
 	if status.Token.LoggedInAt != nil || status.Token.ExpiresAt != nil {
 		t.Fatal("timestamps must be nil without a token")
+	}
+	if status.Token.ClientID != configuredClientID || status.TradePermissions != nil {
+		t.Fatalf("status without token = %#v", status)
+	}
+}
+
+func TestRunStatusShowsClientIDAndTradeScopes(t *testing.T) {
+	const storedClientID = "stored-client-id"
+	const accessToken = "test-access-token"
+	const refreshToken = "test-refresh-token"
+	previousConfig, previousTokenFile, previousFormat := cfg, tokenFile, outputFormat
+	t.Cleanup(func() { cfg, tokenFile, outputFormat = previousConfig, previousTokenFile, previousFormat })
+	tokenFile = t.TempDir() + "/token.enc"
+	cfg = &config.Config{ClientID: "different-configured-client-id"}
+	store := &auth.TokenStore{
+		AccessToken: accessToken, RefreshToken: refreshToken, ExpiresAt: time.Now().Add(time.Hour),
+		ClientID: storedClientID, Scope: "quote:read trade:read accid:*",
+	}
+	if err := store.Save(tokenFile); err != nil {
+		t.Fatalf("save token: %v", err)
+	}
+
+	for _, format := range []string{formatJSON, formatTable} {
+		t.Run(format, func(t *testing.T) {
+			outputFormat = format
+			got := captureStdout(t, func() {
+				if err := runStatus(nil, nil); err != nil {
+					t.Fatalf("runStatus() error = %v", err)
+				}
+			})
+			if strings.Contains(got, accessToken) || strings.Contains(got, refreshToken) {
+				t.Fatal("auth status exposed a token")
+			}
+			if format == formatJSON {
+				assertAuthStatusJSON(t, got, storedClientID)
+			} else if !strings.Contains(got, "Client ID") || !strings.Contains(got, storedClientID) ||
+				!strings.Contains(got, "Trade Permissions") || !strings.Contains(got, "trade:read") ||
+				strings.Contains(got, "trade:write") {
+				t.Fatalf("table did not show client ID and read-only scope:\n%s", got)
+			}
+		})
+	}
+}
+
+func assertAuthStatusJSON(t *testing.T, data, clientID string) {
+	t.Helper()
+	var got struct {
+		Token struct {
+			ClientID string `json:"client_id"`
+		} `json:"token"`
+		TradePermissions []string `json:"trade_permissions"`
+		QuotePermissions []string `json:"quote_permissions"`
+		Permissions      struct {
+			Trade bool `json:"trade"`
+		} `json:"permissions"`
+	}
+	if err := json.Unmarshal([]byte(data), &got); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if got.Token.ClientID != clientID || !got.Permissions.Trade ||
+		!slices.Equal(got.TradePermissions, []string{"trade:read"}) ||
+		!slices.Equal(got.QuotePermissions, []string{"quote:read"}) {
+		t.Fatalf("auth status = %s", data)
+	}
+}
+
+func TestAuthStatusDistinguishesUnknownAndEmptyTradeScopes(t *testing.T) {
+	previousFormat := outputFormat
+	t.Cleanup(func() { outputFormat = previousFormat })
+	outputFormat = formatJSON
+	tests := []struct{ scope, label, wantJSON string }{
+		{"", "unknown", ""},
+		{"quote:read", "none", "[]"},
+	}
+	for _, tt := range tests {
+		store := &auth.TokenStore{Scope: tt.scope, ExpiresAt: time.Now().Add(time.Hour)}
+		store.EnrichMetadata()
+		status := newAuthStatus(store, "")
+		if got := formatTradePermissions(status.TradePermissions); got != tt.label {
+			t.Errorf("trade permissions for %q = %q, want %q", tt.scope, got, tt.label)
+		}
+		text := captureStdout(t, func() {
+			if err := printAuthStatus(status); err != nil {
+				t.Fatalf("print status: %v", err)
+			}
+		})
+		var data map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(text), &data); err != nil {
+			t.Fatalf("decode status: %v", err)
+		}
+		if got := string(data["trade_permissions"]); got != tt.wantJSON {
+			t.Errorf("trade permissions JSON for %q = %q, want %q", tt.scope, got, tt.wantJSON)
+		}
 	}
 }
 

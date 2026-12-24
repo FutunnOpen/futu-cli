@@ -86,7 +86,7 @@ func TestQuoteRESTAggregateSelectsVariantSpec(t *testing.T) {
 	}
 }
 
-func TestSearchAggregateUsesKeywordFlagForSymbolQuery(t *testing.T) {
+func TestSearchAggregateExposesKeywordFlag(t *testing.T) {
 	specs := loadQuoteRESTSpecs()
 	specByCmd := make(map[string]*quoteRESTSpec, len(specs))
 	for i := range specs {

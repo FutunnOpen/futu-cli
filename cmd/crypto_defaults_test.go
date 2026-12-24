@@ -26,9 +26,9 @@ func TestCryptoMaxQtyRequestDefaults(t *testing.T) {
 		name, symbol, orderType, currency, coin string
 		flags                                   []string
 	}{
-		{"defaults", "BTCUSD", "LIMIT", "USD", "BTC", nil},
+		{"defaults", "BTCUSD", "LIMIT", "USD", "BTC", []string{"--price", "65000"}},
 		{"explicit currency and type", "ETHHKD", "MARKET", "HKD", "ETH", []string{"--type", "market", "--currency", "hkd"}},
-		{"explicit coin", "BTCUSD", "LIMIT", "USD", "ETH", []string{"--coin", "eth"}},
+		{"explicit coin", "BTCUSD", "LIMIT", "USD", "ETH", []string{"--coin", "eth", "--price", "65000"}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -43,6 +43,45 @@ func TestCryptoMaxQtyRequestDefaults(t *testing.T) {
 			}
 			if request.OrderType != test.orderType || request.Currency != test.currency || request.Coin != test.coin {
 				t.Fatalf("got type=%q currency=%q coin=%q; want type=%q currency=%q coin=%q", request.OrderType, request.Currency, request.Coin, test.orderType, test.currency, test.coin)
+			}
+		})
+	}
+}
+
+func TestCryptoMaxQtyRejectsInvalidLimitPrice(t *testing.T) {
+	for _, price := range []string{"", "0", "-1", "NaN"} {
+		cmd := cryptoDefaultTestCommands(t)["max-qty"]
+		if err := cmd.Flags().Parse([]string{"--account", "test-account", "--price", price}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := buildCryptoMaxQtyRequest("BTCUSD"); err == nil {
+			t.Errorf("limit purchasing power accepted %q", price)
+		}
+	}
+}
+
+func TestCryptoPageSizeBoundaries(t *testing.T) {
+	for size, valid := range map[int]bool{0: false, 1: true, 50: true, 51: false} {
+		if got := validateCryptoPageSize(size) == nil; got != valid {
+			t.Errorf("page size %d: valid=%t, want %t", size, got, valid)
+		}
+	}
+}
+
+func TestCryptoPlaceOrderRejectsInvalidFlagCombinations(t *testing.T) {
+	for name, flags := range map[string][]string{
+		"both units":     {"--side", "BUY", "--qty", "1", "--cash-qty", "100"},
+		"cash sell":      {"--side", "SELL", "--cash-qty", "100"},
+		"missing expiry": {"--side", "BUY", "--qty", "1", "--time-in-force", "TIF_GTD"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd := cryptoDefaultTestCommands(t)["place"]
+			args := append([]string{"--account", "test-account", "--req-id", "test-request"}, flags...)
+			if err := cmd.Flags().Parse(args); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := buildCryptoPlaceOrderRequest("BTCUSD", ""); err == nil {
+				t.Fatal("invalid flag combination was accepted")
 			}
 		})
 	}

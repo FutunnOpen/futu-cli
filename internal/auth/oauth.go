@@ -26,6 +26,8 @@ const (
 // Default scopes requested during authorization.
 const defaultScopes = "quote:read quote:write trade:read trade:write accid:*"
 
+const consentPrompt = "consent"
+
 // Token endpoint auth method for public clients (CLI).
 const tokenAuthMethodNone = "none"
 
@@ -134,14 +136,14 @@ func RegisterClientWithBaseURL(baseURL, clientName string, redirectURIs []string
 
 // BuildAuthorizationURL constructs the browser URL for user authorization.
 func BuildAuthorizationURL(clientID, redirectURI string, pkce *PKCEParams, state string) string {
-	authURL, _ := BuildAuthorizationURLWithBaseURL(defaultOAuthBaseURL, clientID, redirectURI, pkce, state)
+	authURL, _ := BuildAuthorizationURLWithBaseURL(defaultOAuthBaseURL, clientID, redirectURI, pkce, state, false)
 	return authURL
 }
 
 // BuildAuthorizationURLWithBaseURL constructs the browser URL for user
 // authorization against a specific OAuth base URL.
 func BuildAuthorizationURLWithBaseURL(
-	baseURL, clientID, redirectURI string, pkce *PKCEParams, state string,
+	baseURL, clientID, redirectURI string, pkce *PKCEParams, state string, reauthorize bool,
 ) (string, error) {
 	params := url.Values{
 		"client_id":             {clientID},
@@ -151,6 +153,9 @@ func BuildAuthorizationURLWithBaseURL(
 		"response_type":         {"code"},
 		"scope":                 {defaultScopes},
 		"state":                 {state},
+	}
+	if reauthorize {
+		params.Set("prompt", consentPrompt)
 	}
 	targetURL, err := oauthEndpointURL(baseURL, authorizeURL)
 	if err != nil {

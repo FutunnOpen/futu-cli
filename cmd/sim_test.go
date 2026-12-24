@@ -2,9 +2,14 @@ package cmd
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/futunn/futu/internal/client"
 	"github.com/futunn/futu/internal/service"
 )
 
@@ -42,6 +47,51 @@ func TestFlatSimTradeCommandsAreNotRegistered(t *testing.T) {
 	} {
 		if _, _, err := rootCmd.Find([]string{name}); err == nil {
 			t.Fatalf("flat simulated-trading command %q is still registered", name)
+		}
+	}
+}
+
+func TestSimModifyReadsBackFromTheSameAccount(t *testing.T) {
+	for _, keys := range [][2]string{{"accountId", "orderId"}, {"account_id", "order_id"}} {
+		t.Run(keys[0], func(t *testing.T) {
+			previousSvc, previousFlags := quoteSvc, simFlags
+			t.Cleanup(func() { quoteSvc, simFlags = previousSvc, previousFlags })
+			simFlags.account, simFlags.market, simFlags.quantity, simFlags.price = "", "US", "1", "50"
+			var accountLookups atomic.Int32
+			server := httptest.NewServer(simModifyFixture(t, keys, &accountLookups))
+			defer server.Close()
+			quoteSvc = service.NewQuoteService(client.New(server.URL))
+			captureStdout(t, func() {
+				if err := runSimModifyOrder(simOrderModifyCmd, []string{"123"}); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if got := accountLookups.Load(); got != 1 {
+				t.Fatalf("account looked up %d times, want 1", got)
+			}
+		})
+	}
+}
+
+func simModifyFixture(t *testing.T, keys [2]string, accountLookups *atomic.Int32) http.HandlerFunc {
+	const base = "/api/v1.0/sim-trade/"
+	const accountID = "9223372036854775807"
+	const orderID = "9223372036854775806"
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET " + base + "accounts":
+			accountLookups.Add(1)
+			fmt.Fprintf(w, `{"code":0,"data":{"accounts":[{"%s":%s}]}}`, keys[0], accountID)
+		case "POST " + base + accountID + "/orders/123/modify":
+			fmt.Fprintf(w, `{"code":0,"data":{"%s":%s}}`, keys[1], orderID)
+		case "GET " + base + accountID + "/orders":
+			if got := r.URL.Query().Get("market"); got != "100" {
+				t.Errorf("wire market = %q, want 100", got)
+			}
+			fmt.Fprintf(w, `{"code":0,"data":{"orders":[{"%s":%s}]}}`, keys[1], orderID)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
 		}
 	}
 }

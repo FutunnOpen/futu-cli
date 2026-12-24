@@ -42,6 +42,10 @@ const (
 	cryptoDealHeaderFirstTime  = "FirstTime"
 	cryptoDealHeaderLastTime   = "LastTime"
 	defaultCryptoOrderType     = "LIMIT"
+	cryptoLimitOrderSuffix     = "_LIMIT"
+	cryptoGoodTillDate         = "TIF_GTD"
+	minCryptoPageSize          = 1
+	maxCryptoPageSize          = 50
 	defaultCryptoTimeInForce   = "TIF_GTC"
 	defaultCryptoCurrency      = "USD"
 	cryptoReqIDRandomBytes     = 16
@@ -571,12 +575,19 @@ func buildCryptoMaxQtyRequest(symbol string) (service.CryptoMaxQtyRequest, error
 	if len(currency) == 0 {
 		currency = defaultCryptoCurrency
 	}
+	orderType := cryptoOrderTypeOrDefault(cryptoOrderFlags.orderType)
+	price := strings.TrimSpace(cryptoOrderFlags.price)
+	if orderType == defaultCryptoOrderType || strings.HasSuffix(orderType, cryptoLimitOrderSuffix) {
+		if _, err := normalizePriceString(price); price == "" || err != nil {
+			return service.CryptoMaxQtyRequest{}, fmt.Errorf("--price must be a positive number for %s", orderType)
+		}
+	}
 	return service.CryptoMaxQtyRequest{
 		Account:   account,
-		OrderType: cryptoOrderTypeOrDefault(cryptoOrderFlags.orderType),
+		OrderType: orderType,
 		Currency:  currency,
 		Coin:      cryptoMaxQtyCoin(normalizedSymbol, currency),
-		Price:     strings.TrimSpace(cryptoOrderFlags.price),
+		Price:     price,
 	}, nil
 }
 
@@ -600,6 +611,9 @@ func buildCryptoOrdersRequest() (service.CryptoOrdersRequest, error) {
 	account := resolveAccount(cryptoOrderFlags.account)
 	if len(account) == 0 {
 		return service.CryptoOrdersRequest{}, fmt.Errorf("account ID is required; use --account or configure default_account")
+	}
+	if err := validateCryptoPageSize(cryptoOrderFlags.pageSize); err != nil {
+		return service.CryptoOrdersRequest{}, err
 	}
 	return service.CryptoOrdersRequest{
 		Account:  account,
@@ -627,6 +641,9 @@ func buildCryptoFillsRequest(orderID string) (service.CryptoFillsRequest, error)
 	if len(account) == 0 {
 		return service.CryptoFillsRequest{}, fmt.Errorf("account ID is required; use --account or configure default_account")
 	}
+	if err := validateCryptoPageSize(cryptoOrderFlags.pageSize); err != nil {
+		return service.CryptoFillsRequest{}, err
+	}
 	return service.CryptoFillsRequest{
 		Account:  account,
 		OrderID:  strings.TrimSpace(orderID),
@@ -636,19 +653,20 @@ func buildCryptoFillsRequest(orderID string) (service.CryptoFillsRequest, error)
 }
 
 func buildCryptoHistoryFillsRequest() (service.CryptoFillsRequest, error) {
-	account := resolveAccount(cryptoOrderFlags.account)
-	if len(account) == 0 {
-		return service.CryptoFillsRequest{}, fmt.Errorf("account ID is required; use --account or configure default_account")
+	req, err := buildCryptoFillsRequest("")
+	if err != nil {
+		return service.CryptoFillsRequest{}, err
 	}
-	start, end := cryptoHistoryTimeRange()
-	return service.CryptoFillsRequest{
-		Account:  account,
-		Start:    start,
-		End:      end,
-		Symbol:   normalizeCryptoSymbol(cryptoOrderFlags.symbol),
-		PageSize: cryptoOrderFlags.pageSize,
-		PageFlag: strings.TrimSpace(cryptoOrderFlags.pageFlag),
-	}, nil
+	req.Start, req.End = cryptoHistoryTimeRange()
+	req.Symbol = normalizeCryptoSymbol(cryptoOrderFlags.symbol)
+	return req, nil
+}
+
+func validateCryptoPageSize(size int) error {
+	if size < minCryptoPageSize || size > maxCryptoPageSize {
+		return fmt.Errorf("--page-size must be between %d and %d", minCryptoPageSize, maxCryptoPageSize)
+	}
+	return nil
 }
 
 func cryptoHistoryTimeRange() (int64, int64) {
@@ -676,7 +694,24 @@ func buildCryptoPlaceOrderRequest(symbol string, fixedSide string) (service.Cryp
 	if err != nil {
 		return service.CryptoPlaceOrderRequest{}, err
 	}
-	return newCryptoPlaceOrderRequest(account, symbol, fixedSide, reqID, conditionalInfo), nil
+	req := newCryptoPlaceOrderRequest(account, symbol, fixedSide, reqID, conditionalInfo)
+	if err := validateCryptoPlaceOrder(req); err != nil {
+		return service.CryptoPlaceOrderRequest{}, err
+	}
+	return req, nil
+}
+
+func validateCryptoPlaceOrder(req service.CryptoPlaceOrderRequest) error {
+	switch {
+	case req.Qty != "" && req.CashOrderQty != "":
+		return fmt.Errorf("--qty and --cash-qty are mutually exclusive")
+	case req.Side == orderSideSell && req.CashOrderQty != "":
+		return fmt.Errorf("--cash-qty is not supported for sell orders")
+	case req.TimeInForce == cryptoGoodTillDate && req.ExpireTime == "":
+		return fmt.Errorf("--expire-time is required for %s", cryptoGoodTillDate)
+	default:
+		return nil
+	}
 }
 
 func newCryptoPlaceOrderRequest(

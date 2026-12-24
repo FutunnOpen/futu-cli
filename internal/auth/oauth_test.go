@@ -136,6 +136,7 @@ func TestBuildAuthorizationURLWithBaseURL(t *testing.T) {
 		"http://127.0.0.1:18888/callback",
 		pkce,
 		"state-abc",
+		true,
 	)
 	if err != nil {
 		t.Fatalf("BuildAuthorizationURLWithBaseURL() error = %v", err)
@@ -150,6 +151,9 @@ func TestBuildAuthorizationURLWithBaseURL(t *testing.T) {
 	}
 	if parsed.Path != authorizeURL {
 		t.Fatalf("path = %q, want %q", parsed.Path, authorizeURL)
+	}
+	if got := parsed.Query().Get("prompt"); got != "consent" {
+		t.Fatalf("reauthorization prompt = %q, want consent", got)
 	}
 }
 

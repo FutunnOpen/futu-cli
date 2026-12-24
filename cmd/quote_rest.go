@@ -651,12 +651,12 @@ func runQuoteREST(cmd *cobra.Command, args []string, spec *quoteRESTSpec) error 
 			}
 			fieldParam = p
 			if p.Default != "" {
-				keyword = resolveDateToken(p.Default)
+				keyword = p.Default
 			}
 			break
 		}
 		if fv, err := cmd.Flags().GetString(restParamFlagName(fieldParam)); err == nil && fv != "" {
-			keyword = resolveDateToken(fv)
+			keyword = fv
 		}
 		if len(args) > 0 {
 			keyword = args[0]
@@ -706,6 +706,9 @@ func runQuoteREST(cmd *cobra.Command, args []string, spec *quoteRESTSpec) error 
 		}
 		value, ok, err := readRESTFlag(cmd, p)
 		if err != nil {
+			return err
+		}
+		if err := validateRequiredRESTFlag(cmd, p, value, ok); err != nil {
 			return err
 		}
 		if !ok {
@@ -801,21 +804,21 @@ func isQuoteRESTSymbolParam(name string) bool {
 }
 
 func firstSimAccountID(cmd *cobra.Command) (string, error) {
-	result, err := quoteSvc.Call(cmdContext(cmd), "sim_trade.account_list", client.CallOpts{})
+	result, err := quoteSvc.Call(cmdContext(cmd), simEndpointAccountList, client.CallOpts{})
 	if err != nil {
-		return "", fmt.Errorf("auto-fetching simulated account failed; pass --acc-id: %w", err)
+		return "", fmt.Errorf("auto-fetching simulated account failed; pass --account: %w", err)
 	}
 	data := decodeJSONValue(result.Data)
-	items := extractObjectList(data, "accounts")
+	items := extractObjectList(data, simWrapAccounts)
 	if len(items) == 0 {
 		items = extractObjectList(data, "")
 	}
 	for _, item := range items {
-		if id := jsonString(item, "account_id"); id != "" {
+		if id := simResponseID(item, simFieldResponseAccountID, simFieldAccountIDCamel); id != "" {
 			return id, nil
 		}
 	}
-	return "", fmt.Errorf("no simulated account found; pass --acc-id")
+	return "", fmt.Errorf("no simulated account found; pass --account")
 }
 
 func firstExecutiveName(cmd *cobra.Command, code string) (string, error) {
@@ -1000,8 +1003,25 @@ func isRESTStringFlag(cmd *cobra.Command, name string) bool {
 	return flag != nil && flag.Value.Type() == "string"
 }
 
+func validateRequiredRESTFlag(cmd *cobra.Command, p quoteRESTParam, value any, present bool) error {
+	if !p.Required || p.Source == "path" {
+		return nil
+	}
+	name := restParamFlagName(p)
+	if !cmd.Flags().Changed(name) && p.Default == "" {
+		return fmt.Errorf("--%s is required", name)
+	}
+	text, isText := value.(string)
+	if !present || value == nil || (isText && strings.TrimSpace(text) == "") {
+		return fmt.Errorf("--%s is required", name)
+	}
+	return nil
+}
+
 func parseRESTFlagString(name string, p quoteRESTParam, value string) (any, bool, error) {
-	value = resolveDateToken(value)
+	if isRESTDateField(p.Name) {
+		value = resolveDateToken(value)
+	}
 	if value == "" {
 		return nil, false, nil
 	}
@@ -1020,6 +1040,15 @@ func parseRESTFlagString(name string, p quoteRESTParam, value string) (any, bool
 		return code, true, nil
 	}
 	return value, true, nil
+}
+
+func isRESTDateField(name string) bool {
+	switch name {
+	case "start", "end", "date", "expire_time":
+		return true
+	default:
+		return strings.HasSuffix(name, "_date")
+	}
 }
 
 func putRESTValue(query url.Values, body map[string]any, hasBody bool, p quoteRESTParam, value any) {

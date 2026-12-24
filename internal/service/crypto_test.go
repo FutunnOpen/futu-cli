@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -432,6 +433,43 @@ func TestPlaceCryptoOrderOmitsOptionalFields(t *testing.T) {
 	}
 	if result.OrderID != "C002" {
 		t.Fatalf("order ID = %q", result.OrderID)
+	}
+}
+
+func TestPlaceCryptoOrderRequiresOrderID(t *testing.T) {
+	for _, response := range []string{
+		`{"code":0,"data":{}}`, `{"code":0,"data":{"order_id":" "}}`,
+		`{"s":"ok","d":{}}`, `{"s":"ok","d":{"order_id":"0"}}`,
+	} {
+		t.Run(response, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, response)
+			}))
+			defer server.Close()
+			svc := NewCryptoService(client.New(server.URL))
+			result, err := svc.PlaceOrder(context.Background(), CryptoPlaceOrderRequest{Account: "123"})
+			if result != nil || !errors.Is(err, ErrOrderPlacementUncertain) {
+				t.Fatalf("PlaceOrder() = %+v, %v; want uncertain placement", result, err)
+			}
+		})
+	}
+}
+
+func TestCryptoMutationsKeepRequestedIDWhenResponseOmitsIt(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"code":0,"data":{}}`)
+	}))
+	defer server.Close()
+	svc := NewCryptoService(client.New(server.URL))
+	const orderID = "C123"
+	ctx := context.Background()
+	modified, err := svc.ModifyOrder(ctx, orderID, CryptoModifyOrderRequest{Account: "123"})
+	if err != nil || modified.OrderID != orderID {
+		t.Fatalf("ModifyOrder() = %+v, %v; want order %q", modified, err, orderID)
+	}
+	cancelled, err := svc.CancelOrder(ctx, orderID, CryptoCancelOrderRequest{Account: "123"})
+	if err != nil || cancelled.OrderID != orderID {
+		t.Fatalf("CancelOrder() = %+v, %v; want order %q", cancelled, err, orderID)
 	}
 }
 

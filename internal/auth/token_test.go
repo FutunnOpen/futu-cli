@@ -198,6 +198,44 @@ func TestEnsureValidStoreRefreshesExpiredToken(t *testing.T) {
 	}
 }
 
+func TestConcurrentReauthorizationWinsOverRefresh(t *testing.T) {
+	tests := []struct {
+		name string
+		code int
+		body string
+	}{
+		{"late refresh success", http.StatusOK, `{"access_token":"late-access","expires_in":3600}`},
+		{"old refresh no longer valid", http.StatusBadRequest, `{"error":"invalid_grant"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "token.enc")
+			expired := &TokenStore{AccessToken: "old-access", RefreshToken: "old-refresh"}
+			authorized := &TokenStore{AccessToken: "reauthorized", RefreshToken: "new-refresh",
+				ExpiresAt: time.Now().Add(time.Hour), Scope: "trade:read"}
+			if err := expired.Save(path); err != nil {
+				t.Fatalf("save old token: %v", err)
+			}
+			previousClient := oauthHTTPClient
+			t.Cleanup(func() { oauthHTTPClient = previousClient })
+			oauthHTTPClient = &http.Client{Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				if err := authorized.Save(path); err != nil {
+					t.Fatalf("reauthorize during refresh: %v", err)
+				}
+				return &http.Response{StatusCode: tt.code, Body: io.NopCloser(strings.NewReader(tt.body))}, nil
+			})}
+			got, err := EnsureValidStore("", path)
+			if err != nil || !authorized.sameCredentials(got) {
+				t.Fatalf("refresh did not pick up reauthorization: %v", err)
+			}
+			saved, err := LoadToken(path)
+			if err != nil || !authorized.sameCredentials(saved) || saved.Scope != authorized.Scope {
+				t.Fatalf("new authorization was not preserved: %v", err)
+			}
+		})
+	}
+}
+
 // ── removeFileIfExists ──────────────────────────────────────────────────────
 
 func TestRemoveFileIfExists_NonExistentFile(t *testing.T) {

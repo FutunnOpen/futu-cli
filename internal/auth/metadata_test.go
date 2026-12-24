@@ -2,6 +2,7 @@ package auth
 
 import (
 	"encoding/base64"
+	"slices"
 	"testing"
 	"time"
 )
@@ -67,5 +68,56 @@ func TestOpaqueTokenUsesScopePermissions(t *testing.T) {
 	store.EnrichMetadata()
 	if !store.Permissions.Quote || !store.Permissions.Trade {
 		t.Fatalf("Permissions = %#v", store.Permissions)
+	}
+}
+
+func TestTradeScopesUseRecordedGrant(t *testing.T) {
+	payload := `{"scope":"quote:read trade:read"}`
+	jwt := "header." + base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".signature"
+	tests := []struct {
+		name  string
+		store *TokenStore
+		want  []string
+		known bool
+	}{
+		{"missing scope", NewTokenStore(&TokenResponse{}, "", "", time.Time{}), nil, false},
+		{"legacy default", &TokenStore{Scope: defaultScopes}, nil, false},
+		{"legacy write only", &TokenStore{Scope: "trade:write"}, []string{"trade:write"}, true},
+		{"no trade grant", &TokenStore{Scope: "quote:read accid:*"}, nil, true},
+		{"explicit default", NewTokenStore(&TokenResponse{Scope: defaultScopes}, "", "", time.Time{}),
+			[]string{"trade:read", "trade:write"}, true},
+		{"JWT overrides stored scope", &TokenStore{AccessToken: jwt, Scope: defaultScopes},
+			[]string{"trade:read"}, true},
+		{"deduplicated and sorted", &TokenStore{Scope: "trade:write trade:read trade:write"},
+			[]string{"trade:read", "trade:write"}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.store.EnrichMetadata()
+			got, known := tt.store.TradeScopes()
+			if known != tt.known || !slices.Equal(got, tt.want) {
+				t.Fatalf("TradeScopes() = %v, %t; want %v, %t", got, known, tt.want, tt.known)
+			}
+		})
+	}
+}
+
+func TestTradeScopesAfterRefresh(t *testing.T) {
+	previous := NewTokenStore(&TokenResponse{Scope: defaultScopes}, "", "", time.Time{})
+	inherited := buildUpdatedStore(&TokenResponse{}, previous, "")
+	assertTradeScopes(t, inherited, []string{"trade:read", "trade:write"})
+	narrowed := buildUpdatedStore(&TokenResponse{Scope: "quote:read trade:read"}, previous, "")
+	assertTradeScopes(t, narrowed, []string{"trade:read"})
+	unknown := buildUpdatedStore(&TokenResponse{}, &TokenStore{Scope: defaultScopes}, "")
+	if scopes, known := unknown.TradeScopes(); known {
+		t.Fatalf("refresh promoted an ambiguous legacy scope: %v", scopes)
+	}
+}
+
+func assertTradeScopes(t *testing.T, store *TokenStore, want []string) {
+	t.Helper()
+	got, known := store.TradeScopes()
+	if !known || !slices.Equal(got, want) {
+		t.Fatalf("TradeScopes() = %v, %t; want %v, true", got, known, want)
 	}
 }

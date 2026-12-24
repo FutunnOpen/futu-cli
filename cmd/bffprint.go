@@ -21,18 +21,54 @@ func printBFFResult(result *service.BFFResult, renderTable func()) {
 
 func printBFFJSON(result *service.BFFResult) {
 	data := decodeJSONValue(result.Data)
-	if len(result.Pagination) == 0 && len(result.Skipped) == 0 {
+	pagination := decodeJSONValue(result.Pagination)
+	cursor := mergeBFFTimeCursor(data, pagination, decodeJSONValue(result.NextTime))
+	if len(result.Pagination) == 0 && len(result.Skipped) == 0 && cursor == nil {
 		_ = output.PrintJSON(os.Stdout, data)
 		return
 	}
 	payload := map[string]any{"data": data}
-	if value := decodeJSONValue(result.Pagination); value != nil {
-		payload["pagination"] = value
+	if pagination != nil {
+		payload["pagination"] = pagination
 	}
 	if value := decodeJSONValue(result.Skipped); value != nil {
 		payload["skipped"] = value
 	}
+	if cursor != nil {
+		payload[bffTimeCursorKey] = cursor
+	}
 	_ = output.PrintJSON(os.Stdout, payload)
+}
+
+const bffTimeCursorKey = "next_time"
+
+// Keep existing cursor locations and bare object responses. If data is not an
+// object, the caller can carry a legacy cursor alongside it in the envelope.
+func mergeBFFTimeCursor(data, pagination, cursor any) any {
+	if !hasBFFTimeCursor(cursor) {
+		return nil
+	}
+	object, objectData := data.(map[string]any)
+	page, _ := pagination.(map[string]any)
+	if hasBFFTimeCursor(object[bffTimeCursorKey]) || hasBFFTimeCursor(page[bffTimeCursorKey]) {
+		return nil
+	}
+	if objectData {
+		object[bffTimeCursorKey] = cursor
+		return nil
+	}
+	return cursor
+}
+
+func hasBFFTimeCursor(value any) bool {
+	switch typed := value.(type) {
+	case json.Number:
+		return typed != "0"
+	case string:
+		return typed != "" && typed != "0"
+	default:
+		return false
+	}
 }
 
 func decodeJSONValue(raw json.RawMessage) any {

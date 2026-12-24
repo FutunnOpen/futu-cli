@@ -217,11 +217,10 @@ func (s *QuoteService) GetHistoryKLine(ctx context.Context, symbol string, param
 	if len(params.Start) > 0 {
 		query.Set("start", params.Start)
 	}
-	if len(params.End) > 0 {
-		query.Set("end", params.End)
-	}
 	if params.NextTime != 0 {
 		query.Set("next_time", strconv.FormatInt(params.NextTime, 10))
+	} else if len(params.End) > 0 {
+		query.Set("end", params.End)
 	}
 	query.Set("ktype", strconv.Itoa(params.KType))
 	query.Set("autype", strconv.Itoa(params.AUType))

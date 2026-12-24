@@ -25,6 +25,7 @@ type TokenStore struct {
 	ClientName       string         `json:"client_name"`
 	ClientID         string         `json:"client_id"`
 	Scope            string         `json:"scope,omitempty"`
+	ScopeReported    bool           `json:"scope_reported,omitempty"`
 	Account          AccountInfo    `json:"account,omitempty"`
 	Permissions      PermissionInfo `json:"permissions"`
 	QuotePermissions []string       `json:"quote_permissions,omitempty"`
@@ -52,11 +53,15 @@ type PermissionInfo struct {
 
 // Save persists the token to an AES-GCM encrypted file.
 func (t *TokenStore) Save(path string) error {
+	return withTokenFileLock(path, func() error { return t.saveLocked(path) })
+}
+
+func (t *TokenStore) saveLocked(path string) error {
 	data, err := json.Marshal(t)
 	if err != nil {
 		return fmt.Errorf("marshal token: %w", err)
 	}
-	if err := EncryptAndSave(path, data); err != nil {
+	if err := encryptAndSaveLocked(path, data); err != nil {
 		return fmt.Errorf("save token file: %w", err)
 	}
 	return nil
@@ -72,18 +77,65 @@ func LoadToken(path string) (*TokenStore, error) {
 }
 
 func migrateTokenFromKeyring(path string, fileErr error) (*TokenStore, error) {
-	data, err := LoadFromKeyring()
-	if err != nil {
+	if _, err := LoadFromKeyring(); err != nil {
 		return nil, fmt.Errorf("load token file: %w", fileErr)
 	}
-	store, err := unmarshalToken(data)
+	var store *TokenStore
+	err := withTokenFileLock(path, func() error {
+		if current, err := readTokenFile(path); err == nil {
+			store = current
+			return nil
+		}
+		data, err := LoadFromKeyring()
+		if err != nil {
+			return err
+		}
+		store, err = unmarshalToken(data)
+		if err != nil {
+			return err
+		}
+		return store.saveLocked(path)
+	})
 	if err != nil {
-		return nil, err
-	}
-	if err := store.Save(path); err != nil {
 		return nil, fmt.Errorf("migrate token from keyring: %w", err)
 	}
 	return store, nil
+}
+
+// readTokenFile reads without migration so it can also run under the writer lock.
+func readTokenFile(path string) (*TokenStore, error) {
+	data, _, err := decryptTokenFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return unmarshalToken(data)
+}
+
+// ReplaceIfCurrent saves updated only if the stored credentials still match t.
+// It returns the token that won the update, which may be a newer login.
+func (t *TokenStore) ReplaceIfCurrent(path string, updated *TokenStore) (*TokenStore, error) {
+	var active *TokenStore
+	err := withTokenFileLock(path, func() error {
+		current, err := readTokenFile(path)
+		if err != nil {
+			return err
+		}
+		active = current
+		if !t.sameCredentials(current) {
+			return nil
+		}
+		active = updated
+		return updated.saveLocked(path)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return active, nil
+}
+
+func (t *TokenStore) sameCredentials(other *TokenStore) bool {
+	return t.AccessToken == other.AccessToken && t.RefreshToken == other.RefreshToken &&
+		t.ClientID == other.ClientID && t.ExpiresAt.Equal(other.ExpiresAt)
 }
 
 // unmarshalToken deserializes a TokenStore from JSON bytes.
@@ -97,11 +149,13 @@ func unmarshalToken(data []byte) (*TokenStore, error) {
 
 // DeleteToken removes the token file.
 func DeleteToken(path string) error {
-	if err := removeFileIfExists(path); err != nil {
-		return fmt.Errorf("delete token file: %w", err)
-	}
-	_ = deleteLegacyToken()
-	return nil
+	return withTokenFileLock(path, func() error {
+		if err := removeFileIfExists(path); err != nil {
+			return fmt.Errorf("delete token file: %w", err)
+		}
+		_ = deleteLegacyToken()
+		return nil
+	})
 }
 
 // IsExpired checks whether the access token needs to be refreshed.
@@ -164,16 +218,23 @@ func RefreshStoredTokenWithBaseURL(
 	}
 	resp, err := RefreshAccessTokenWithBaseURL(baseURL, clientID, store.RefreshToken)
 	if err != nil {
+		if current, loadErr := readTokenFile(path); loadErr == nil && !store.sameCredentials(current) && !current.IsExpired() {
+			return current, nil
+		}
 		return nil, fmt.Errorf("refresh token: %w", err)
 	}
 	if len(resp.RefreshToken) == 0 {
 		resp.RefreshToken = store.RefreshToken
 	}
 	updated := buildUpdatedStore(resp, store, clientID)
-	if err := updated.Save(path); err != nil {
+	current, err := store.ReplaceIfCurrent(path, updated)
+	if err != nil {
 		return nil, fmt.Errorf("save refreshed token: %w", err)
 	}
-	return updated, nil
+	if current != updated && current.IsExpired() {
+		return nil, errors.New("stored token changed during refresh and is expired")
+	}
+	return current, nil
 }
 
 func resolveClientID(clientID string, store *TokenStore) string {
@@ -185,10 +246,12 @@ func resolveClientID(clientID string, store *TokenStore) string {
 
 // buildUpdatedStore creates a new TokenStore from a refresh response.
 func buildUpdatedStore(resp *TokenResponse, previous *TokenStore, clientID string) *TokenStore {
-	updated := NewTokenStore(resp, previous.ClientName, clientID, previous.LoggedInAt)
+	updated := newTokenStore(resp, previous.ClientName, clientID, previous.LoggedInAt)
 	if len(updated.Scope) == 0 {
 		updated.Scope = previous.Scope
+		updated.ScopeReported = previous.ScopeReported
 	}
+	updated.EnrichMetadata()
 	if accountInfoEmpty(updated.Account) {
 		updated.Account = previous.Account
 	}

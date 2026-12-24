@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 )
 
@@ -16,7 +17,13 @@ const (
 
 // PrintJSON writes v as pretty-printed JSON to w.
 func PrintJSON(w io.Writer, v any) error {
-	value, err := cleanJSON(v)
+	return PrintJSONPreservingFields(w, v)
+}
+
+// PrintJSONPreservingFields keeps the specified top-level fields if present,
+// even if their values would normally be removed by JSON cleanup.
+func PrintJSONPreservingFields(w io.Writer, v any, fields ...string) error {
+	value, err := cleanJSON(v, fields...)
 	if err != nil {
 		return err
 	}
@@ -48,7 +55,7 @@ func PrintJSONCompact(w io.Writer, v any) error {
 	return nil
 }
 
-func cleanJSON(value any) (any, error) {
+func cleanJSON(value any, fields ...string) (any, error) {
 	data, err := json.Marshal(value)
 	if err != nil {
 		return nil, fmt.Errorf("marshaling JSON: %w", err)
@@ -58,6 +65,9 @@ func cleanJSON(value any) (any, error) {
 	var decoded any
 	if err := decoder.Decode(&decoded); err != nil {
 		return nil, fmt.Errorf("decoding JSON for cleanup: %w", err)
+	}
+	if object, ok := decoded.(map[string]any); ok {
+		return cleanJSONObject(object, fields...), nil
 	}
 	return cleanJSONValue(decoded), nil
 }
@@ -76,10 +86,10 @@ func cleanJSONValue(value any) any {
 	}
 }
 
-func cleanJSONObject(object map[string]any) map[string]any {
+func cleanJSONObject(object map[string]any, fields ...string) map[string]any {
 	for key, value := range object {
 		cleaned := cleanJSONValue(value)
-		if isEmptyJSONValue(cleaned) {
+		if isEmptyJSONValue(cleaned) && !slices.Contains(fields, key) {
 			delete(object, key)
 			continue
 		}

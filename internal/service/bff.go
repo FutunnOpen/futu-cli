@@ -21,6 +21,8 @@ type bffEnvelope struct {
 	Pagination json.RawMessage `json:"pagination"`
 	Error      *bffErrorBlock  `json:"error"`
 	Skipped    json.RawMessage `json:"skipped"`
+	NextTime   json.RawMessage `json:"next_time"`
+	Extra      json.RawMessage `json:"extra"`
 }
 
 // BFFResult is a decoded BFF envelope payload.
@@ -28,6 +30,7 @@ type BFFResult struct {
 	Data       json.RawMessage
 	Pagination json.RawMessage
 	Skipped    json.RawMessage
+	NextTime   json.RawMessage
 }
 
 func (s *QuoteService) callBFF(ctx context.Context, endpoint string, opts client.CallOpts) (*BFFResult, error) {
@@ -46,7 +49,20 @@ func (s *QuoteService) callBFF(ctx context.Context, endpoint string, opts client
 		Data:       env.Data,
 		Pagination: env.Pagination,
 		Skipped:    env.Skipped,
+		NextTime:   env.timeCursor(),
 	}, nil
+}
+
+func (e bffEnvelope) timeCursor() json.RawMessage {
+	var extra struct {
+		NextTime json.RawMessage `json:"next_time"`
+	}
+	if len(e.Extra) > 0 && json.Unmarshal(e.Extra, &extra) == nil {
+		if len(extra.NextTime) > 0 && string(extra.NextTime) != "null" && string(extra.NextTime) != "0" {
+			return extra.NextTime
+		}
+	}
+	return e.NextTime
 }
 
 func unmarshalBFFData[T any](raw json.RawMessage, dest *T) error {

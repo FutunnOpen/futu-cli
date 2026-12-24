@@ -8,65 +8,81 @@ import (
 	"time"
 )
 
-const jwtSegmentCount = 3
+const (
+	jwtSegmentCount  = 3
+	quoteScopePrefix = "quote:"
+	tradeScopePrefix = "trade:"
+)
 
 // NewTokenStore enriches an OAuth2 response with locally available metadata.
 func NewTokenStore(
 	response *TokenResponse, clientName, clientID string, loggedInAt time.Time,
 ) *TokenStore {
+	store := newTokenStore(response, clientName, clientID, loggedInAt)
+	store.EnrichMetadata()
+	return store
+}
+
+func newTokenStore(response *TokenResponse, clientName, clientID string, loggedInAt time.Time) *TokenStore {
 	if loggedInAt.IsZero() {
 		loggedInAt = time.Now()
 	}
 	account := response.Account
 	mergeResponseAccount(&account, response)
-	scope := response.Scope
-	if len(scope) == 0 {
-		scope = defaultScopes
+	scope := strings.TrimSpace(response.Scope)
+	var expiresAt time.Time
+	if response.ExpiresIn > 0 {
+		expiresAt = time.Now().Add(time.Duration(response.ExpiresIn) * time.Second)
 	}
-	store := &TokenStore{
+	return &TokenStore{
 		AccessToken: response.AccessToken, RefreshToken: response.RefreshToken,
-		ExpiresAt:  time.Now().Add(time.Duration(response.ExpiresIn) * time.Second),
+		ExpiresAt:  expiresAt,
 		LoggedInAt: loggedInAt, ClientName: clientName, ClientID: clientID,
-		Scope: scope, Account: account,
+		Scope: scope, ScopeReported: len(scope) > 0, Account: account,
 		QuotePermissions: append([]string(nil), response.QuotePermissions...),
 	}
-	store.updateScopePermissions()
-	store.enrichFromAccessToken()
-	return store
 }
 
 // EnrichMetadata fills missing metadata from JWT claims without network access.
 func (t *TokenStore) EnrichMetadata() {
-	t.enrichFromAccessToken()
+	if claims, ok := decodeJWTClaims(t.AccessToken); ok {
+		t.enrichFromClaims(claims)
+	}
+	scope := t.Scope
+	if len(scope) == 0 {
+		// Preserve the existing quote and coarse access summaries without recording
+		// the default request as a grant.
+		scope = defaultScopes
+	}
+	t.QuotePermissions = normalizePermissions(t.QuotePermissions, scope, quoteScopePrefix)
+	t.updateScopePermissions(scope)
 }
 
-func (t *TokenStore) enrichFromAccessToken() {
-	if len(t.Scope) == 0 {
-		t.Scope = defaultScopes
+// TradeScopes returns the trade scopes and whether the granted scope is known.
+func (t *TokenStore) TradeScopes() ([]string, bool) {
+	// Older versions stored the default request when no scope was reported.
+	if len(t.Scope) == 0 || (!t.ScopeReported && t.Scope == defaultScopes) {
+		return nil, false
 	}
-	claims, ok := decodeJWTClaims(t.AccessToken)
-	if !ok {
-		t.QuotePermissions = normalizePermissions(t.QuotePermissions, t.Scope)
-		t.updateScopePermissions()
-		return
-	}
+	return normalizePermissions(nil, t.Scope, tradeScopePrefix), true
+}
+
+func (t *TokenStore) enrichFromClaims(claims map[string]any) {
 	if t.LoggedInAt.IsZero() {
 		t.LoggedInAt = claimTime(claims, "iat")
 	}
 	if t.ExpiresAt.IsZero() {
 		t.ExpiresAt = claimTime(claims, "exp")
 	}
-	if scope, ok := claims["scope"].(string); ok && len(scope) > 0 {
+	if scope, ok := claims["scope"].(string); ok && len(strings.TrimSpace(scope)) > 0 {
 		t.Scope = scope
+		t.ScopeReported = true
 	}
 	fillAccountFromClaims(&t.Account, claims)
 	claimPermissions := firstStringSliceClaim(
 		claims, "quote_permissions", "quote_permission", "quote_markets", "market_permissions",
 	)
-	t.QuotePermissions = normalizePermissions(
-		append(t.QuotePermissions, claimPermissions...), t.Scope,
-	)
-	t.updateScopePermissions()
+	t.QuotePermissions = append(t.QuotePermissions, claimPermissions...)
 }
 
 func decodeJWTClaims(token string) (map[string]any, bool) {
@@ -112,12 +128,12 @@ func fillAccountFields(account *AccountInfo, accountClaims map[string]any) {
 	}
 }
 
-func (t *TokenStore) updateScopePermissions() {
-	for _, scope := range strings.Fields(t.Scope) {
-		if strings.HasPrefix(scope, "quote:") {
+func (t *TokenStore) updateScopePermissions(scopes string) {
+	for _, scope := range strings.Fields(scopes) {
+		if strings.HasPrefix(scope, quoteScopePrefix) {
 			t.Permissions.Quote = true
 		}
-		if strings.HasPrefix(scope, "trade:") && !t.Permissions.TradeChecked {
+		if strings.HasPrefix(scope, tradeScopePrefix) && !t.Permissions.TradeChecked {
 			t.Permissions.Trade = true
 		}
 	}
@@ -191,7 +207,7 @@ func stringSlice(value any) []string {
 	}
 }
 
-func normalizePermissions(permissions []string, scope string) []string {
+func normalizePermissions(permissions []string, scope, prefix string) []string {
 	seen := make(map[string]struct{})
 	for _, permission := range permissions {
 		if len(permission) > 0 {
@@ -199,7 +215,7 @@ func normalizePermissions(permissions []string, scope string) []string {
 		}
 	}
 	for _, permission := range strings.Fields(scope) {
-		if strings.HasPrefix(permission, "quote:") {
+		if strings.HasPrefix(permission, prefix) {
 			seen[permission] = struct{}{}
 		}
 	}

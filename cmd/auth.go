@@ -30,6 +30,7 @@ const (
 	labelStatus       = "Status"
 	labelExpires      = "Expires"
 	labelClientName   = "Client Name"
+	labelClientID     = "Client ID"
 	labelLoggedInAt   = "Logged In At"
 	labelQuoteAccess  = "Quote Access"
 	labelTradeAccess  = "Trade Access"
@@ -40,9 +41,16 @@ const (
 	labelActivePkgs   = "Activated Packages"
 	labelInactivePkgs = "Unactivated Packages"
 	labelQuotePerms   = "Quote Permissions"
+	labelTradePerms   = "Trade Permissions"
 	messageUsingToken = "Already signed in. Reusing the existing token."
 	messageRefreshed  = "Token refreshed."
 	messageLoginOK    = "Login successful."
+)
+
+const (
+	statusScopeUnknown = "unknown"
+	statusScopeNone    = "none"
+	tradeScopesJSONKey = "trade_permissions"
 )
 
 const authorizationTimeout = 30 * time.Minute
@@ -50,12 +58,18 @@ const authorizationTimeout = 30 * time.Minute
 var (
 	clientNameFlag string
 	noBrowserFlag  bool
+	reuseTokenFlag bool
 )
 
 var registerOAuthClient = auth.RegisterClientWithBaseURL
 
 var authCmd = &cobra.Command{Use: "auth", Short: "Manage OAuth2 authentication"}
-var loginCmd = &cobra.Command{Use: "login", Short: "Sign in with OAuth2", RunE: runLogin}
+var loginCmd = &cobra.Command{
+	Use:   "login",
+	Short: "Start a new OAuth2 authorization",
+	Long:  "Start a new OAuth2 authorization, keeping the current token until the new login succeeds.",
+	RunE:  runLogin,
+}
 var logoutCmd = &cobra.Command{
 	Use:   "logout",
 	Short: "Clear the stored OAuth token",
@@ -64,13 +78,14 @@ var logoutCmd = &cobra.Command{
 	RunE:  runLogout,
 }
 var statusCmd = &cobra.Command{
-	Use: "status", Short: "Show local token, account, and market-data permission status", RunE: runStatus,
+	Use: "status", Short: "Show local OAuth client, token, account, and permission status", RunE: runStatus,
 }
 var registerCmd = &cobra.Command{Use: "register", Short: "Re-register the OAuth2 client", RunE: runRegister}
 
 func init() {
 	loginCmd.Flags().StringVar(&clientNameFlag, "client-name", "", "Client name used to identify the AI agent (default: user@host)")
 	loginCmd.Flags().BoolVar(&noBrowserFlag, "no-browser", false, "Do not open a browser automatically (default: false)")
+	loginCmd.Flags().BoolVar(&reuseTokenFlag, "reuse-token", false, "Reuse or refresh the existing token if possible before starting a new authorization")
 	authCmd.AddCommand(loginCmd, logoutCmd, statusCmd, registerCmd)
 	rootCmd.AddCommand(authCmd)
 }
@@ -79,10 +94,14 @@ func runLogin(_ *cobra.Command, _ []string) error {
 	if cfg == nil {
 		return fmt.Errorf("configuration not loaded; please check your config file")
 	}
-	if useExistingToken(effectiveTokenFile()) {
+	return loginWith(effectiveTokenFile(), reuseTokenFlag, startLocalLogin)
+}
+
+func loginWith(path string, reuseToken bool, authorize func(string, bool) error) error {
+	if reuseToken && useExistingToken(path) {
 		return nil
 	}
-	return startLocalLogin(effectiveTokenFile())
+	return authorize(path, !reuseToken)
 }
 
 func useExistingToken(path string) bool {
@@ -117,7 +136,7 @@ func useExistingToken(path string) bool {
 	return true
 }
 
-func startLocalLogin(path string) error {
+func startLocalLogin(path string, reauthorize bool) error {
 	server, err := newLoginCallbackServer()
 	if err != nil {
 		return fmt.Errorf("start callback server: %w", err)
@@ -132,7 +151,7 @@ func startLocalLogin(path string) error {
 	if err != nil {
 		return err
 	}
-	if err := assignAuthorizationURL(request); err != nil {
+	if err := assignAuthorizationURL(request, reauthorize); err != nil {
 		return err
 	}
 	if err := presentAuthorizationURL(request.URL); err != nil {
@@ -175,13 +194,13 @@ func newAuthorizationRequest(clientID, redirectURI string) (*authorizationReques
 	}, nil
 }
 
-func assignAuthorizationURL(request *authorizationRequest) error {
+func assignAuthorizationURL(request *authorizationRequest, reauthorize bool) error {
 	oauthBaseURL, err := currentOAuthBaseURL()
 	if err != nil {
 		return err
 	}
 	request.URL, err = auth.BuildAuthorizationURLWithBaseURL(
-		oauthBaseURL, request.ClientID, request.RedirectURI, request.PKCE, request.State,
+		oauthBaseURL, request.ClientID, request.RedirectURI, request.PKCE, request.State, reauthorize,
 	)
 	if err != nil {
 		return fmt.Errorf("build authorization URL: %w", err)
@@ -405,6 +424,9 @@ func runRegister(_ *cobra.Command, _ []string) error {
 
 func saveLoginToken(response *auth.TokenResponse, clientID, path string) error {
 	store := auth.NewTokenStore(response, auth.BuildClientName(clientNameFlag), clientID, time.Time{})
+	if len(strings.TrimSpace(store.AccessToken)) == 0 || store.IsExpired() {
+		return errors.New("authorization did not return a usable access token")
+	}
 	if err := store.Save(path); err != nil {
 		return fmt.Errorf("save token: %w", err)
 	}
@@ -414,14 +436,18 @@ func saveLoginToken(response *auth.TokenResponse, clientID, path string) error {
 }
 
 func syncStoredAccount(path string, store *auth.TokenStore) {
+	previous := *store
 	store.EnrichMetadata()
 	if store.LoggedInAt.IsZero() {
 		store.LoggedInAt = tokenFileModTime(path)
 	}
-	if accountMetadataComplete(store.Account) {
-		_ = store.Save(path)
-		return
+	if !accountMetadataComplete(store.Account) {
+		fillStoredAccount(store)
 	}
+	_, _ = previous.ReplaceIfCurrent(path, store)
+}
+
+func fillStoredAccount(store *auth.TokenStore) {
 	source, _ := reportSourceHeaderValue()
 	httpClient := client.New(
 		cfg.APIBase,
@@ -433,7 +459,6 @@ func syncStoredAccount(path string, store *auth.TokenStore) {
 	accounts, err := service.NewTradeService(httpClient).ListAccounts(context.Background())
 	if err != nil {
 		markTradePermission(store, err)
-		_ = store.Save(path)
 		return
 	}
 	if account := selectStatusAccount(accounts); account != nil {
@@ -441,7 +466,6 @@ func syncStoredAccount(path string, store *auth.TokenStore) {
 		store.Permissions.Trade = true
 		store.Permissions.TradeChecked = true
 	}
-	_ = store.Save(path)
 }
 
 func accountMetadataComplete(account auth.AccountInfo) bool {
@@ -511,7 +535,7 @@ func runStatus(_ *cobra.Command, _ []string) error {
 	path := effectiveTokenFile()
 	store, err := auth.LoadToken(path)
 	if err != nil {
-		if err := printAuthStatus(newAuthStatus(nil, path)); err != nil {
+		if err := printAuthStatus(newAuthStatus(nil, configuredStatusClientID())); err != nil {
 			return err
 		}
 		return fmt.Errorf("%s", statusNotLoggedIn)
@@ -527,7 +551,14 @@ func runStatus(_ *cobra.Command, _ []string) error {
 	if len(store.Account.AccountID) == 0 {
 		store.Account.AccountID = cfg.DefaultAcct
 	}
-	return printAuthStatus(newAuthStatus(store, path))
+	return printAuthStatus(newAuthStatus(store, configuredStatusClientID()))
+}
+
+func configuredStatusClientID() string {
+	if cfg != nil {
+		return cfg.ClientID
+	}
+	return ""
 }
 
 func refreshTokenIfExpired(path string, store *auth.TokenStore) (*auth.TokenStore, error) {
@@ -571,6 +602,7 @@ type tokenStatus struct {
 	LoggedInAt *int64 `json:"logged_in_at"`
 	ExpiresAt  *int64 `json:"expires_at"`
 	ClientName string `json:"client_name,omitempty"`
+	ClientID   string `json:"client_id,omitempty"`
 }
 
 type authStatusData struct {
@@ -578,6 +610,7 @@ type authStatusData struct {
 	Permissions      permissionStatus  `json:"permissions"`
 	Account          *auth.AccountInfo `json:"account,omitempty"`
 	QuotePermissions []string          `json:"quote_permissions,omitempty"`
+	TradePermissions *[]string         `json:"trade_permissions,omitempty"`
 }
 
 type permissionStatus struct {
@@ -585,9 +618,9 @@ type permissionStatus struct {
 	Trade bool `json:"trade"`
 }
 
-func newAuthStatus(store *auth.TokenStore, _ string) authStatusData {
+func newAuthStatus(store *auth.TokenStore, configuredClientID string) authStatusData {
 	status := authStatusData{
-		Token:            tokenStatus{Status: statusNotLoggedIn},
+		Token:            tokenStatus{Status: statusNotLoggedIn, ClientID: configuredClientID},
 		QuotePermissions: []string{},
 	}
 	if store == nil {
@@ -600,6 +633,9 @@ func newAuthStatus(store *auth.TokenStore, _ string) authStatusData {
 	status.Token.LoggedInAt = unixTimePointer(store.LoggedInAt)
 	status.Token.ExpiresAt = unixTimePointer(store.ExpiresAt)
 	status.Token.ClientName = store.ClientName
+	if len(store.ClientID) > 0 {
+		status.Token.ClientID = store.ClientID
+	}
 	status.Permissions = permissionStatus{
 		Quote: store.Permissions.Quote,
 		Trade: store.Permissions.Trade,
@@ -609,6 +645,9 @@ func newAuthStatus(store *auth.TokenStore, _ string) authStatusData {
 		status.Account = &account
 	}
 	status.QuotePermissions = store.QuotePermissions
+	if scopes, known := store.TradeScopes(); known {
+		status.TradePermissions = &scopes
+	}
 	return status
 }
 
@@ -628,7 +667,10 @@ func unixTimePointer(value time.Time) *int64 {
 }
 
 func printAuthStatus(status authStatusData) error {
-	printResult(status, func() { renderStatusTable(status) })
+	if isJSONOutput() {
+		return output.PrintJSONPreservingFields(os.Stdout, status, tradeScopesJSONKey)
+	}
+	renderStatusTable(status)
 	return nil
 }
 
@@ -638,13 +680,27 @@ func renderStatusTable(status authStatusData) {
 	tw.AddRow(labelLoggedInAt, formatOptionalTime(status.Token.LoggedInAt))
 	tw.AddRow(labelExpires, formatOptionalTime(status.Token.ExpiresAt))
 	addStatusRow(tw, labelClientName, status.Token.ClientName)
+	addStatusRow(tw, labelClientID, status.Token.ClientID)
 	tw.AddRow(labelQuoteAccess, formatPermission(status.Permissions.Quote))
 	tw.AddRow(labelTradeAccess, formatPermission(status.Permissions.Trade))
 	if status.Account != nil {
 		addAccountStatusRows(tw, *status.Account)
 	}
 	addStatusRow(tw, labelQuotePerms, strings.Join(status.QuotePermissions, ", "))
+	if status.Token.Status != statusNotLoggedIn {
+		tw.AddRow(labelTradePerms, formatTradePermissions(status.TradePermissions))
+	}
 	tw.Render()
+}
+
+func formatTradePermissions(scopes *[]string) string {
+	if scopes == nil {
+		return statusScopeUnknown
+	}
+	if len(*scopes) == 0 {
+		return statusScopeNone
+	}
+	return strings.Join(*scopes, ", ")
 }
 
 func addAccountStatusRows(tw *output.TableWriter, account auth.AccountInfo) {

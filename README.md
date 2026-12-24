@@ -132,16 +132,19 @@ client_id_api_base
 client_id_oauth_base
 redirect_uri
 default_account
+token_file
 auto_update
 ```
+
+`config list --format json` returns a string-valued object and omits blank values; `config get <key>` prints plain text. Loading configuration can create a default file. `config init` starts login.
 
 `client_id` is bound to both `client_id_api_base` and `client_id_oauth_base`. If either binding is missing or does not match the current `api_base`, `futu auth login` registers and saves a new `client_id` instead of reusing the old one.
 
 ## Telemetry
 
-Each API call is reported to `https://ai-report.futunn.com` so a failed or slow command can be traced back to your account without asking you to copy logs. The report is sent with the same OAuth access token as the call, which lets support match it to the session that just ran, see whether the CLI or an agent sent an invalid request, and tell you if your installed version is out of date.
+Business HTTP requests made through the reporting-enabled client produce a report per attempt to `https://ai-report.futunn.com`. The report uses the session's OAuth access token so support can trace a failed or slow request. OAuth, login account-metadata lookup, connectivity checks, and update requests are outside this reporting path.
 
-A report includes the command name, HTTP method, API path, status code, duration, CLI version, operating system, architecture, agent name, and the sanitized request and response. Token, password, and secret fields are removed. Securities, account, and crypto trading payloads are masked. Quote and other calls keep the remaining request and response fields, including order IDs, so a specific request can be identified when you ask for help. There is no setting to turn reporting off.
+A report can include the command name, HTTP method, API path, status code, duration, CLI version, platform, agent name, and request and response data. Masking applies to structured fields, with broader masking for securities, account, and crypto payloads. It does not imply that every path, error string, or non-JSON response is scrubbed. There is no setting to turn reporting off.
 
 ## Commands
 
@@ -151,14 +154,21 @@ Most commands support `--format json` for JSON output and `--format table` (defa
 
 | Command | Description |
 |---------|-------------|
-| `futu auth login` | OAuth2 Authorization Code + PKCE login; reuses valid token, refreshes when needed |
+| `futu auth login` | Start a new OAuth2 authorization (including when already signed in) |
+| `futu auth login --reuse-token` | Reuse or refresh the existing token before starting a new authorization |
 | `futu auth login --no-browser` | Print the authorization URL instead of opening a browser; paste the callback URL back |
-| `futu auth status` | Show token validity, permissions, account ID, and expiry from the local token file |
+| `futu auth status` | Show the OAuth client ID, token expiry, account ID, and quote and trade permissions |
 | `futu auth status --format json` | Show local authentication status as JSON |
-| `futu auth logout` | Delete the local token file only; no server-side call |
+| `futu auth logout` | Clear the local token file and any legacy keyring token; no server-side call |
 | `futu auth register` | Re-register the OAuth2 client (only if the registered client needs resetting) |
-| `futu check` | Verify token validity online and measure API HTTP latency |
-| `futu check --format json` | Verify token and API connectivity as JSON |
+| `futu check` | Check local session state and independently probe API reachability |
+| `futu check --format json` | Return `session.token` and `connectivity.api.ok`; check both rather than relying on the exit code |
+
+Run `futu auth login` to change granted permissions; no logout is needed. The CLI keeps the current token until the exchange succeeds. If you cancel or the exchange fails, the token is not replaced. Use `--no-browser` for manual authorization. Scripts that relied on `auth login` returning without a browser prompt when a valid token already exists can use `--reuse-token` to keep that behavior.
+
+`auth status --format json` reports the OAuth client ID as `token.client_id`, using the local client configuration if the token has no client ID. `trade_permissions` lists the recorded OAuth scopes, such as `trade:read` and `trade:write`, separately from the existing `permissions.trade` summary. An empty list means no trade scopes were granted; an omitted field means scope details are unavailable (`unknown` in the table for a stored token).
+
+`auth status` may refresh and save an expired or near-expiry token, or migrate a legacy keyring token. `check` does not verify the token against a business endpoint.
 
 ### Market Data
 

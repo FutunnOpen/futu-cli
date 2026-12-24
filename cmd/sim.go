@@ -41,6 +41,9 @@ const (
 	simFieldOrderType         = "order_type"
 	simFieldOrderSide         = "order_side"
 	simFieldOrderID           = "order_id"
+	simFieldOrderIDCamel      = "orderId"
+	simFieldAccountIDCamel    = "accountId"
+	simFieldResponseAccountID = "account_id"
 	simFieldQuantity          = "qty"
 	simFieldPrice             = "price"
 	simFieldText              = "text"
@@ -324,7 +327,7 @@ func runSimModifyOrder(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := verifySimOrderPresent(cmd, orderID); err != nil {
+	if err := verifySimOrderPresent(cmd, opts.PathParams[simFieldAccountID], orderID); err != nil {
 		return err
 	}
 	printSimEndpointResult(result, "")
@@ -425,17 +428,22 @@ func simPathOpts(cmd *cobra.Command, orderID string) (client.CallOpts, error) {
 }
 
 func simQueryOpts(cmd *cobra.Command) (client.CallOpts, error) {
-	opts, err := simPathOpts(cmd, "")
+	account, err := resolveSimAccount(cmd)
 	if err != nil {
 		return client.CallOpts{}, err
 	}
+	return simAccountMarketQueryOpts(account)
+}
+
+func simAccountMarketQueryOpts(account string) (client.CallOpts, error) {
 	market, err := simMarketValue(simFlags.market)
 	if err != nil {
 		return client.CallOpts{}, err
 	}
-	opts.Params = url.Values{}
-	opts.Params.Set(simFieldMarket, strconv.Itoa(market))
-	return opts, nil
+	return client.CallOpts{
+		PathParams: map[string]string{simFieldAccountID: account},
+		Params:     url.Values{simFieldMarket: {strconv.Itoa(market)}},
+	}, nil
 }
 
 func simMarketBody() (map[string]any, error) {
@@ -577,7 +585,8 @@ func printSimEndpointResult(result *service.BFFResult, wrap string) {
 }
 
 func validateSimOrderResult(endpoint string, result *service.BFFResult) (string, error) {
-	orderID := strings.TrimSpace(jsonString(simOrderResultObject(result), simFieldOrderID))
+	object, _ := decodeJSONValue(result.Data).(map[string]any)
+	orderID := simObjectOrderID(object)
 	if orderID == "" || orderID == simInvalidOrderID {
 		return "", fmt.Errorf("%s returned invalid %s %q; order may not have been submitted",
 			endpoint, simFieldOrderID, orderID)
@@ -585,13 +594,21 @@ func validateSimOrderResult(endpoint string, result *service.BFFResult) (string,
 	return orderID, nil
 }
 
-func simOrderResultObject(result *service.BFFResult) map[string]any {
-	object, _ := decodeJSONValue(result.Data).(map[string]any)
-	return object
+func simObjectOrderID(object map[string]any) string {
+	return simResponseID(object, simFieldOrderID, simFieldOrderIDCamel)
 }
 
-func verifySimOrderPresent(cmd *cobra.Command, orderID string) error {
-	opts, err := simQueryOpts(cmd)
+func simResponseID(object map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if id := strings.TrimSpace(jsonString(object, key)); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func verifySimOrderPresent(cmd *cobra.Command, account, orderID string) error {
+	opts, err := simAccountMarketQueryOpts(account)
 	if err != nil {
 		return err
 	}
@@ -612,7 +629,7 @@ func simOrderListContains(result *service.BFFResult, orderID string) bool {
 		orders = jsonObjectList(data, "")
 	}
 	for _, order := range orders {
-		if strings.TrimSpace(jsonString(order, simFieldOrderID)) == orderID {
+		if simObjectOrderID(order) == orderID {
 			return true
 		}
 	}

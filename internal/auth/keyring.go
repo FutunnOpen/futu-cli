@@ -45,6 +45,10 @@ func DeleteFromKeyring() error {
 // EncryptAndSave saves AES-GCM encrypted data using a random key protected by
 // the operating system keyring.
 func EncryptAndSave(path string, data []byte) error {
+	return withTokenFileLock(path, func() error { return encryptAndSaveLocked(path, data) })
+}
+
+func encryptAndSaveLocked(path string, data []byte) error {
 	key, err := getOrCreateEncryptionKey()
 	if err != nil {
 		return fmt.Errorf("load token encryption key: %w", err)
@@ -52,9 +56,6 @@ func EncryptAndSave(path string, data []byte) error {
 	encrypted, err := encryptAESGCM(key, data)
 	if err != nil {
 		return fmt.Errorf("encrypt token: %w", err)
-	}
-	if err := ensureParentDir(path); err != nil {
-		return err
 	}
 	return writeFileAtomically(path, encrypted)
 }
@@ -86,27 +87,41 @@ func writeFileAtomically(path string, data []byte) error {
 
 // DecryptAndLoad loads and decrypts AES-GCM encrypted data from the specified file path.
 func DecryptAndLoad(path string) ([]byte, error) {
+	data, legacy, err := decryptTokenFile(path)
+	if err != nil || !legacy {
+		return data, err
+	}
+	// Re-read under the writer lock so migration cannot restore a token
+	// that another CLI process just replaced or deleted.
+	_ = withTokenFileLock(path, func() error {
+		current, legacy, err := decryptTokenFile(path)
+		if err != nil || !legacy {
+			return err
+		}
+		return encryptAndSaveLocked(path, current)
+	})
+	return data, nil
+}
+
+func decryptTokenFile(path string) (data []byte, legacy bool, err error) {
 	encrypted, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read token file: %w", err)
+		return nil, false, fmt.Errorf("read token file: %w", err)
 	}
 	key, keyErr := loadEncryptionKey()
 	if keyErr == nil {
 		if decrypted, decryptErr := decryptAESGCM(key, encrypted); decryptErr == nil {
-			return decrypted, nil
+			return decrypted, false, nil
 		}
 	}
 	decrypted, legacyErr := decryptAESGCM(deriveMachineKey(), encrypted)
 	if legacyErr != nil {
 		if keyErr != nil {
-			return nil, fmt.Errorf("load token encryption key: %w", keyErr)
+			return nil, false, fmt.Errorf("load token encryption key: %w", keyErr)
 		}
-		return nil, legacyErr
+		return nil, false, legacyErr
 	}
-	if err := EncryptAndSave(path, decrypted); err != nil {
-		return decrypted, nil
-	}
-	return decrypted, nil
+	return decrypted, true, nil
 }
 
 func getOrCreateEncryptionKey() ([]byte, error) {

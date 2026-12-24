@@ -22,6 +22,7 @@ const (
 	endpointCryptoDealFills    = "crypto.deal.fills"
 	endpointCryptoDealHistory  = "crypto.deal.history"
 	DefaultCryptoPageSize      = 50
+	invalidCryptoOrderID       = "0"
 )
 
 // CryptoService provides access to cryptocurrency trading endpoints.
@@ -342,7 +343,11 @@ func (s *CryptoService) PlaceOrder(ctx context.Context, req CryptoPlaceOrderRequ
 	if err := checkCryptoOrderAPIStatus(resp); err != nil {
 		return nil, err
 	}
-	return cryptoOrderResult(resp), nil
+	result := cryptoOrderResult(resp, "")
+	if err := ValidatePlacedOrderID(result.OrderID); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // ModifyOrder changes the price, quantity, or condition of a crypto order.
@@ -363,7 +368,7 @@ func (s *CryptoService) ModifyOrder(
 	if err := checkCryptoOrderAPIStatus(resp); err != nil {
 		return nil, err
 	}
-	return cryptoOrderResult(resp), nil
+	return cryptoOrderResult(resp, orderID), nil
 }
 
 // CancelOrder cancels a crypto order.
@@ -384,7 +389,7 @@ func (s *CryptoService) CancelOrder(
 	if err := checkCryptoOrderAPIStatus(resp); err != nil {
 		return nil, err
 	}
-	return cryptoOrderResult(resp), nil
+	return cryptoOrderResult(resp, orderID), nil
 }
 
 func checkCryptoAPIStatus(resp cryptoTotalBalanceResponse) error {
@@ -467,11 +472,13 @@ func normalizeCryptoFillList(list CryptoFillList) CryptoFillList {
 	return list
 }
 
-func cryptoOrderResult(resp cryptoOrderResponse) *CryptoOrderResult {
-	if len(resp.Data.OrderID) > 0 {
-		return &resp.Data
+func cryptoOrderResult(resp cryptoOrderResponse, fallback string) *CryptoOrderResult {
+	for _, value := range []string{resp.Data.OrderID, resp.LegacyData.OrderID} {
+		if id := strings.TrimSpace(value); id != "" && id != invalidCryptoOrderID {
+			return &CryptoOrderResult{OrderID: id}
+		}
 	}
-	return &resp.LegacyData
+	return &CryptoOrderResult{OrderID: fallback}
 }
 
 func newCryptoPlaceOrderPayload(req CryptoPlaceOrderRequest) cryptoPlaceOrderPayload {
